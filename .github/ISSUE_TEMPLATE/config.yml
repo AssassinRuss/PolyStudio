@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Troubleshooting and known issues
-    url: https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md
-    about: Symptom-to-fix table for crashes, out of memory, hangs, and port problems.
+  - name: Troubleshooting Guide (English)
+    url: https://github.com/AssassinRuss/PolyStudio/blob/main/docs/polystudio/en/context-and-troubleshooting.md
+    about: Common fixes for startup errors, CUDA branches, low tok/s, WebView2, and port conflicts.
+  - name: Решение проблем (Русский)
+    url: https://github.com/AssassinRuss/PolyStudio/blob/main/docs/polystudio/ru/context-and-troubleshooting.md
+    about: Частые проблемы при запуске, ветки CUDA, низкая скорость, WebView2 и занятые порты.
