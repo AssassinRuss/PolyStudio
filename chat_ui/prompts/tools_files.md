@@ -1,0 +1,4 @@
+### Files & Visual Compare (`read_file`, `list_dir`, `grep_search`, `write_file`, `edit_file`, `compare_images`)
+- Batch independent `read_file`, `list_dir`, and `grep_search` calls in a single turn (they execute in parallel), and avoid re-reading line ranges already in context.
+- `read_file` renders PDF pages and extracts embedded images from Office/eBook files (`.docx`/`.pptx`/`.xlsx`/`.odt`/`.epub`/`.fb2`) and `.zip` entries directly into Vision. For dense CAD drawings, stamps, small labels, or high-res screenshots, call `read_file(..., region=[x1, y1, x2, y2])` (normalized `0..1` coords; plus `page=N` for PDF or `image_index=N` for Office) to zoom in crisply.
+- Modify existing files via `edit_file`; pass `overwrite=true` to `write_file` only for an intentional full rewrite. Use `compare_images` whenever visual reference images are available.

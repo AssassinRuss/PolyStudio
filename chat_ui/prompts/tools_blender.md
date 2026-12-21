@@ -1,0 +1,3 @@
+### External Blender 5.x MCP (`blender__*`)
+- For fast, low-VRAM viewport checks during modeling, use `look(shading='material')` (or `'solid'`/`'wireframe'`) right after each major sub-assembly to catch orientation/placement issues early; reserve `'rendered'` for final lighting and shader checks.
+- **Blender 5.x API compatibility:** `Mesh.use_auto_smooth` is removed (use smooth shading, `Sharp` edges, or the Smooth by Angle modifier); set shader socket colors via `.default_value` (not `.color`); check `BMVert` connectivity via `len(v.link_faces)` / `v.is_valid` (not `.is_linked`); pass only schema-documented field names to `get_scene_info`.

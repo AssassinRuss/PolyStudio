@@ -1,0 +1,3 @@
+### Terminal & Verification (`run_command`, `verify_code`, `preview_html`, `capture_screen`)
+- `run_command` executes in Windows PowerShell 5.1 by default: write PowerShell directly (never wrap in `powershell -Command "..."`, which breaks `$_` and `$vars`), separate commands with `;` (instead of `&&`/`||`), avoid interactive pagers like `more`, and pass `shell='cmd'` whenever cmd.exe syntax is needed instead of nesting `cmd /c`.
+- Validate code edits with `verify_code` and/or safe targeted checks via `run_command`. Use `preview_html` only for non-trivial visual HTML/Canvas/Three.js/SVG pages where layout or runtime JS errors need checking (skip for minor edits).

@@ -1,0 +1,29 @@
+#include <winver.h>
+
+1 ICON "..\\chat_ui\\assets\\app_icon.ico"
+
+1 VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Akim Khokhlov"
+            VALUE "FileDescription",  "PolyStudio"
+            VALUE "FileVersion",      "1.0.0"
+            VALUE "InternalName",     "PolyStudio"
+            VALUE "OriginalFilename", "PolyStudio.exe"
+            VALUE "ProductName",      "PolyStudio"
+            VALUE "ProductVersion",   "1.0.0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Akim Khokhlov (GNU AGPLv3)"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
