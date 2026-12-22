@@ -7811,7 +7811,7 @@ class Service:
                 with self.status_lock:
                     self.status.update(busy=True, phase="saving the session" if action == "save"
                                        else "restoring a session", started=time.time(), first_token=None,
-                                       prompt_tokens=None, generated=None, max_tokens=None)
+                                       prompt_tokens=None, generated=None, phase_start=0, max_tokens=None)
                 try:
                     if action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
                         from serve.session_save_retry import session_file
@@ -8603,6 +8603,8 @@ class Service:
         live = {"state": state, "queued": s.get("queued", 0), "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
                 "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
+                "phase_tokens": (max(0, int(s.get("generated") or 0) - int(s.get("phase_start") or 0))
+                                 if s.get("busy") and s.get("generated") is not None else None),
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
                 "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
@@ -9692,16 +9694,22 @@ class Service:
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st
+            prev_n = int(s.get("generated") or 0)
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
             (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
             for ev in evs:
                 if ev.kind == "reasoning":
+                    if s.get("phase") != "thinking":
+                        s["phase_start"] = prev_n
                     s["phase"] = "thinking"
                 elif ev.kind == "content":
+                    if s.get("phase") != "answering":
+                        s["phase_start"] = prev_n
                     s["phase"] = "answering"
                 elif ev.kind == "tool_start":
+                    s["phase_start"] = prev_n
                     s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
@@ -9729,17 +9737,19 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, emit_raw_progress=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         try:
             if not self.preserve_thinking:
-                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                     emit_raw_progress=emit_raw_progress)
                 return
             reasoning, text = [], []
-            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                           emit_raw_progress=emit_raw_progress):
                 if kind == "event" and payload.kind in ("reasoning", "content"):
                     (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
                 yield kind, payload
@@ -9772,7 +9782,7 @@ class Service:
         return out
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, emit_raw_progress=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
@@ -9853,7 +9863,8 @@ class Service:
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
-                                 call_format=self.call_format, opened=opened, compact_think=self.compact_think)
+                                 call_format=self.call_format, opened=opened, compact_think=self.compact_think,
+                                 emit_raw_progress=emit_raw_progress)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -10019,7 +10030,7 @@ class Service:
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                                  generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                  generated=0, phase_start=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
@@ -10531,7 +10542,8 @@ class Service:
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call",
                                                              call_format=self.call_format,
-                                                             compact_think=self.compact_think)
+                                                             compact_think=self.compact_think,
+                                                             emit_raw_progress=emit_raw_progress)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if loop_guard is not None:
                                         loop_guard.reset()
@@ -10928,7 +10940,7 @@ def _full_mcp_status(svc: Service) -> dict:
 
 
 def _resolve_request_tools(svc: Service, req: dict, own_names: set[str], pace_meta: dict | None = None, wait_s: float = 10.0):
-    """Resolve per-request built-in tools & external MCP tools.
+    """Resolve per-request built-in tools & lazy external MCP gateway tools.
 
     Supports both:
       - New structured `"strata_tools": {"builtin": ["files", "terminal", "web"], "mcp": ["blender"]}`
@@ -10945,6 +10957,18 @@ def _resolve_request_tools(svc: Service, req: dict, own_names: set[str], pace_me
     if isinstance(raw_scopes, list) and any(str(x or "").strip().lower().lstrip("/") == "grill-me" for x in raw_scopes):
         extra_bt = ("ask_question",)
 
+    def _lazy_mcp_pair(srv_filter):
+        if hub is None:
+            return [], set()
+        if wait_s > 0:
+            hub.wait(wait_s, servers=srv_filter)
+        mt = hub.lazy_template_tools(exclude=(own_names | b_set), servers=srv_filter)
+        if not mt:
+            return [], set()
+        # Accept both lazy gateway calls (`mcp_get_schema`, `mcp_call`) and legacy direct `server__tool` calls from older chats
+        direct_routes = set(hub.routes(servers=srv_filter).keys()) - own_names - b_set
+        return mt, {t["name"] for t in mt} | direct_routes
+
     if isinstance(st, dict):
         req_b = st.get("builtin")
         if bt is not None and ((isinstance(req_b, list) and len(req_b) > 0) or extra_bt):
@@ -10958,10 +10982,9 @@ def _resolve_request_tools(svc: Service, req: dict, own_names: set[str], pace_me
         req_m = st.get("mcp")
         if hub is not None and (req_m is True or req_m == "*" or (isinstance(req_m, list) and len(req_m) > 0)):
             srv_filter = None if (req_m is True or req_m == "*") else [str(x) for x in req_m]
-            if wait_s > 0:
-                hub.wait(wait_s, servers=srv_filter)
-            m_tools = hub.template_tools(exclude=(own_names | b_set), servers=srv_filter)
-        return b_tools, m_tools, b_set, {t["name"] for t in m_tools}
+            m_tools, m_names = _lazy_mcp_pair(srv_filter)
+            return b_tools, m_tools, b_set, m_names
+        return b_tools, [], b_set, set()
 
     if req.get("strata_mcp") is True or extra_bt:
         if bt is not None:
@@ -10973,10 +10996,9 @@ def _resolve_request_tools(svc: Service, req: dict, own_names: set[str], pace_me
             b_tools = bt.template_tools(groups=groups, exclude=own_names, extra_tools=extra_bt)
         b_set = {t["name"] for t in b_tools}
         if req.get("strata_mcp") is True and hub is not None and hub.servers:
-            if wait_s > 0:
-                hub.wait(wait_s)
-            m_tools = hub.template_tools(exclude=(own_names | b_set))
-        return b_tools, m_tools, b_set, {t["name"] for t in m_tools}
+            m_tools, m_names = _lazy_mcp_pair(None)
+            return b_tools, m_tools, b_set, m_names
+        return b_tools, [], b_set, set()
 
     return [], [], set(), set()
 
@@ -11051,7 +11073,8 @@ def _wrap_restore_access_mode(gen, ap_mod, restore_mode: str | None, chat_id: st
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names, pre_events=None, pace_meta=None, builtin_hub=None, builtin_names=None, tool_ctx=None,
-                 access_mode: str | None = None, access_scope: str | None = None, command_scopes: list[str] | None = None):
+                 access_mode: str | None = None, access_scope: str | None = None, command_scopes: list[str] | None = None,
+                 allowed_mcp_servers: set[str] | None = None):
     """Service.run with Built-in + MCP tools executed here + PACE v2 fault-tolerant mid-turn & mid-response compaction.
 
     Supports concurrent batch execution for parallel-safe built-in tools (read/search/web/verify/compare)
@@ -11212,6 +11235,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         arg_buf: dict[str, list[str]] = {}
         arg_len: dict[str, int] = {}
         arg_last: dict[str, float] = {}
+        raw_need_comma: set[str] = set()
+        raw_closed_ids: set[str] = set()
 
         step_sampling = dict(run_sampling)
         if pace_on and not finalizing:
@@ -11231,20 +11256,43 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             if pace_on and not effort_is_off and b_eff > 0:
                 step_sampling["reasoning_budget_tokens"] = max(512, b_eff - carried_thought_tokens)
 
-        for kind, x in svc.run(ids, thinking, tools, max_new, step_sampling, cancel, declared_only=True):
+        for kind, x in svc.run(ids, thinking, tools, max_new, step_sampling, cancel, declared_only=True,
+                               emit_raw_progress=True):
             if kind == "done":
                 done = x
                 continue
             if kind == "event":
                 ev: Event = x
+                if ev.kind in ("tool_raw_delta", "tool_raw_end"):
+                    if ev.call is not None and ev.call.name in exec_names and ev.text:
+                        cid = ev.call.id
+                        if ev.kind == "tool_raw_delta":
+                            raw_need_comma.add(cid)
+                        else:
+                            raw_closed_ids.add(cid)
+                        arg_buf.setdefault(cid, []).append(ev.text)
+                        arg_len[cid] = arg_len.get(cid, 0) + len(ev.text)
+                        now = time.monotonic()
+                        if arg_len[cid] >= 240 or (now - arg_last.get(cid, 0.0)) >= 0.09:
+                            yield "mcp", {"event": "args", "id": cid, "delta": "".join(arg_buf.pop(cid, ()))}
+                            arg_len[cid] = 0
+                            arg_last[cid] = now
+                    continue
                 if ev.call is not None and ev.call.name in exec_names:
                     cid = ev.call.id
                     if ev.kind == "tool_start":          # the model has started writing a call: say so at once
                         started_mcp_ids.append(cid)
                         yield "mcp", {"event": "start", "id": cid, "name": ev.call.name}
                     elif ev.kind == "tool_args" and ev.text:
-                        arg_buf.setdefault(cid, []).append(ev.text)
-                        arg_len[cid] = arg_len.get(cid, 0) + len(ev.text)
+                        if cid in raw_closed_ids:
+                            continue
+                        piece = ev.text
+                        if cid in raw_need_comma:
+                            raw_need_comma.discard(cid)
+                            if piece and not piece.startswith((",", "}", "{")):
+                                piece = "," + piece
+                        arg_buf.setdefault(cid, []).append(piece)
+                        arg_len[cid] = arg_len.get(cid, 0) + len(piece)
                         now = time.monotonic()
                         if arg_len[cid] >= 240 or (now - arg_last.get(cid, 0.0)) >= 0.09:
                             yield "mcp", {"event": "args", "id": cid, "delta": "".join(arg_buf.pop(cid, ()))}
@@ -11256,6 +11304,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                             yield "mcp", {"event": "args", "id": cid, "delta": "".join(tail)}
                         arg_len.pop(cid, None)
                         arg_last.pop(cid, None)
+                        raw_need_comma.discard(cid)
+                        raw_closed_ids.discard(cid)
                         completed_mcp_ids.add(cid)
                         calls.append(ev.call)
                     continue
@@ -11535,7 +11585,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
         def _call_meta(call_obj):
             if call_obj.name in b_names and builtin_hub is not None:
-                return builtin_hub.group_of(call_obj.name) or "builtin", call_obj.name, True, None
+                return builtin_hub.group_of(call_obj.name) or "builtin", call_obj.name, True, None, call_obj.arguments
+            if call_obj.name == "mcp_get_schema":
+                args_d = call_obj.arguments if isinstance(call_obj.arguments, dict) else {}
+                srv_s = str(args_d.get("server") or "mcp").strip() or "mcp"
+                return srv_s, "mcp_get_schema", False, {"annotations": {"readOnlyHint": True}}, args_d
+            if call_obj.name == "mcp_call" and hub is not None:
+                s_obj, real_tl, tmeta, inner_args, _err = hub.resolve_lazy_target(
+                    call_obj.arguments, allowed_servers=allowed_mcp_servers
+                )
+                srv_s = s_obj.name if s_obj is not None else str((call_obj.arguments or {}).get("server") or "mcp")
+                return srv_s, (real_tl or "mcp_call"), False, tmeta, inner_args
             s, tool = hub.routes().get(call_obj.name, (None, call_obj.name)) if hub is not None else (None, call_obj.name)
             tmeta = None
             if s is not None and isinstance(getattr(s, "tools", None), list):
@@ -11543,7 +11603,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     if isinstance(td, dict) and td.get("name") == tool:
                         tmeta = td
                         break
-            return (s.name if s else None), tool, False, tmeta
+            return (s.name if s else None), tool, False, tmeta, call_obj.arguments
 
         def _exec_one(call_obj):
             if call_obj.name in b_names and builtin_hub is not None:
@@ -11554,16 +11614,20 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     cancel=cancel,
                     policy_approved=(_ap is not None),
                 )
+            if call_obj.name == "mcp_get_schema" and hub is not None:
+                return hub.get_schema_call(call_obj.arguments, allowed_servers=allowed_mcp_servers)
+            if call_obj.name == "mcp_call" and hub is not None:
+                return hub.call_lazy(call_obj.arguments, cancel=cancel, allowed_servers=allowed_mcp_servers)
             return hub.call(call_obj.name, call_obj.arguments, cancel)
 
         def _eval_call(call_obj):
             if _ap is None:
                 return None, "ask", "desktop"
             cur_mode, cur_scope = _ap.get_live_access(active_access_mode, active_access_scope, active_chat_id)
-            srv_nm, tl_nm, is_b, tmeta = _call_meta(call_obj)
+            srv_nm, tl_nm, is_b, tmeta, eff_args = _call_meta(call_obj)
             dec = _ap.evaluate_tool_call(
                 tl_nm if not is_b else call_obj.name,
-                call_obj.arguments,
+                eff_args,
                 cur_mode,
                 scope=cur_scope,
                 tool_ctx=tool_ctx,
@@ -11574,6 +11638,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             return dec, cur_mode, cur_scope
 
         def _is_par_safe(call_obj) -> bool:
+            if call_obj.name == "mcp_get_schema":
+                return True
             if not (call_obj.name in b_names and builtin_hub is not None and builtin_hub.is_parallel_safe(call_obj.name)):
                 return False
             dec, _, _ = _eval_call(call_obj)
@@ -11604,9 +11670,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             if is_par:
                 from concurrent.futures import ThreadPoolExecutor
                 for c in seg:
-                    srv_nm, tl_nm, _, _ = _call_meta(c)
+                    srv_nm, tl_nm, _, _, eff_args = _call_meta(c)
                     yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": srv_nm,
-                                  "tool": tl_nm, "arguments": c.arguments, "round": rounds}
+                                  "tool": tl_nm, "arguments": eff_args, "round": rounds}
                 ex = ThreadPoolExecutor(max_workers=min(6, len(seg)))
                 futs = [ex.submit(_exec_one, c) for c in seg]
                 try:
@@ -11635,7 +11701,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                         aborted_batch = True
                         break
                     except Exception as exc:
-                        srv_nm, tl_nm, _, _ = _call_meta(c)
+                        srv_nm, tl_nm, _, _, _ = _call_meta(c)
                         r = {"server": srv_nm, "tool": tl_nm, "ok": False, "text": f"error: {exc}",
                              "chars": len(str(exc)) + 7, "truncated": False, "ms": 0}
                     print(f"[strata] tool {c.name} (parallel): {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
@@ -11648,10 +11714,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     break
             else:
                 c = seg[0]
-                srv_nm, tl_nm, _, _ = _call_meta(c)
+                srv_nm, tl_nm, _, _, eff_args = _call_meta(c)
                 dec, cur_mode, cur_scope = _eval_call(c)
                 yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": srv_nm,
-                              "tool": tl_nm, "arguments": c.arguments, "round": rounds}
+                              "tool": tl_nm, "arguments": eff_args, "round": rounds}
 
                 # 1) Hard Deny (read-only / outside scope in RO-Deny / system suicide) — give model crystal-clear actionable reason
                 if dec is not None and dec.action == "deny":
@@ -11689,7 +11755,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                         "name": c.name,
                         "server": srv_nm,
                         "tool": tl_nm,
-                        "arguments": c.arguments,
+                        "arguments": eff_args,
                         "mode": cur_mode,
                         "scope": cur_scope,
                         "reason": dec.reason,
@@ -13979,6 +14045,12 @@ def make_handler(svc: Service):
                     pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
                                               resident=pin_resolved["resident"], cancel=cancel)
                 use_pace_loop = use_mcp or (pace_meta is not None and validator is None and not force)
+                req_st = req.get("strata_tools")
+                req_mcp_filter = (
+                    {str(x) for x in req_st.get("mcp")}
+                    if isinstance(req_st, dict) and isinstance(req_st.get("mcp"), list)
+                    else None
+                )
                 run = run_with_mcp(
                     svc, svc.mcp if m_names else None, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                     m_names,
@@ -13989,6 +14061,7 @@ def make_handler(svc: Service):
                     access_mode=req_access_mode,
                     access_scope=req_access_scope,
                     command_scopes=req_cmd_scopes,
+                    allowed_mcp_servers=req_mcp_filter,
                 ) if use_pace_loop else None
                 if run is not None and restore_access_mode:
                     run = _wrap_restore_access_mode(run, _ap_req, restore_access_mode, am_cid)
@@ -14431,16 +14504,17 @@ def make_handler(svc: Service):
                         per_b[g] = max(0, n_all_bt - n_wo)
                 per_m = {}
                 if svc.mcp is not None and svc.mcp.servers:
-                    all_mt = svc.mcp.template_tools()
+                    all_srv_names = sorted(svc.mcp.servers.keys())
+                    all_mt = svc.mcp.lazy_template_tools()
                     n_all_mt = len(counter.encode_prompt(empty_msgs, all_mt, kw, store=False)) if all_mt else n_empty
-                    for sname in sorted(svc.mcp.servers.keys()):
-                        st = svc.mcp.template_tools(servers=[sname])
-                        if not st:
+                    for sname in all_srv_names:
+                        s_lines = svc.mcp.lazy_index_lines(servers=[sname])
+                        if not s_lines:
                             per_m[sname] = 0
                             continue
-                        st_names = {x["name"] for x in st}
-                        wo = [x for x in all_mt if x["name"] not in st_names]
-                        n_wo = len(counter.encode_prompt(empty_msgs, wo or None, kw, store=False))
+                        others = [k for k in all_srv_names if k != sname]
+                        wo = svc.mcp.lazy_template_tools(servers=others) if others else None
+                        n_wo = len(counter.encode_prompt(empty_msgs, wo, kw, store=False))
                         per_m[sname] = max(0, n_all_mt - n_wo)
                 out["per_builtin_group"] = per_b
                 out["per_mcp_server"] = per_m

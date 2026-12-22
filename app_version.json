@@ -1,6 +1,6 @@
 {
   "app": "PolyStudio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "engine_version": "0.1.66",
   "cuda13_engine_src": "ee02deab19a38d72",
   "cuda12_engine_version": "0.1.66-sm61",

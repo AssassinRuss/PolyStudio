@@ -14,9 +14,13 @@ The switcher sits in the chat composer (for example, `Desktop · Ask` or `Projec
 | **Project** | Active project folder + current conversation folder | Everyday work on a specific codebase (disabled in chats without an assigned project) |
 | **Desktop** | Entire user filesystem (excluding critical Windows system directories) | System tasks, environment setup, or working across multiple repositories at once |
 
+> If you paste a quoted folder path from Windows Explorer when adding a project, PolyStudio strips the surrounding quotes automatically so the `Project` perimeter resolves cleanly.
+
 **Perimeter rule:** any attempt to cross outside the active scope (`Chat` or `Project`) — reading outside files, editing them, running a command with an outside working directory, or previewing an outside HTML file — triggers an **Ask** approval card in `Read-Only (Ask)`, `Ask`, and `Turbo`, and is immediately rejected (**Deny**) in `Read-Only (Deny)`.
 
-**Read exception:** global rules, skills, and base prompt directories (`chats/rules/`, `chats/skills/`, `chat_ui/prompts/`) are always readable by the agent regardless of scope.
+**Read exceptions:**
+- Global rules, skills, and base prompt directories (`chats/rules/`, `chats/skills/`, `chat_ui/prompts/`) are always readable by the agent regardless of scope.
+- Read-only program probe commands (`Test-Path`, `Get-Command`, `where`, `dir`, `Get-ChildItem`, `Get-Item`) targeting standard Windows install directories (`Program Files`, `Program Files (x86)`, `%LOCALAPPDATA%\Programs`, `ProgramData\chocolatey\bin`) are allowed without prompting in `Chat` and `Project` scopes so the agent can check whether tools like Blender or FFmpeg are installed. Any write to those directories remains `dangerous`.
 
 ## 2. Axis 2 — Action Mode
 
@@ -33,6 +37,7 @@ Additional rules:
 - **Default combination:** `Desktop · Ask` (configurable in **Settings -> Appearance**). Each conversation remembers its own selected pair.
 - **`verify_code`:** denied in `Read-Only (Deny)`, prompts with Ask in `Read-Only (Ask)` and `Ask`, runs automatically inside scope in `Turbo`.
 - **Secret files** (`.env`, private keys such as `id_rsa`/`*.pem`/`*.key`): blocked even for reading in `Read-Only (Deny)`, and require Ask in every mode except `Desktop · Turbo`.
+- **`mcp_get_schema`:** inspecting the schema of a connected MCP server is treated as read-only and runs automatically; actual execution via `mcp_call` is checked against the rules for the target tool.
 
 ## 3. Shell Command Classification
 

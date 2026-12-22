@@ -20,12 +20,12 @@ Notes:
 
 ## Features
 
-- **Native Windows app (`PolyStudio.exe`):** WebView2 window with GPU rendering disabled (0 MB VRAM). Includes a right-side pane for project files, diffs, background tasks, and an embedded PowerShell terminal, plus light/dark themes and English/Russian UI.
-- **`YourPC` configurator and settings:** Scans your hardware on first launch to build an initial engine config. Working defaults are applied automatically, and you can edit hardware or engine parameters, the system prompt, accent colors, and font size directly in the UI whenever needed.
-- **Tools, Vision, and MCP:** Built-in tool groups can be enabled or disabled per chat. The agent works with local files, runs PowerShell or `cmd` commands, connects to external MCP servers, reads screenshots, images, and documents via Vision, and has a separate toggle for internet access.
+- **Native Windows app (`PolyStudio.exe`):** Edge WebView2 window with GPU rendering disabled (0 MB VRAM) and lazy startup — the app opens immediately and loads the model into VRAM on your first message or via **Load model**. Includes a right-side pane for files, diffs, background tasks, and PowerShell, a native Windows Save-As dialog, built-in updates (`Restart to Update →`), light/dark themes, and English/Russian UI.
+- **`YourPC` configurator and multi-build models:** Scans your hardware on first launch and calculates VRAM reserve, KV cache, and context length directly from GGUF headers. You can save multiple `Qwen4-35B-A3B` builds (different quants or fine-tunes) with their own settings and switch between them right from the top bar, even mid-conversation.
+- **Tools, Vision, and Lazy MCP:** Built-in tool groups toggle per chat without reloading the GPU. The agent works with local files, runs PowerShell or `cmd`, reads screenshots, images, and documents via Vision (snapshots stay viewable and downloadable offline), and connects external MCP servers with on-demand schemas (`mcp_get_schema` / `mcp_call`) so large toolsets barely touch the prompt budget.
 - **2-axis access control:** Working scope (`Chat`, `Project`, `Desktop`) and confirmation mode (`Read-Only (Deny)`, `Read-Only (Ask)`, `Ask`, `Turbo`) are independent and switch on the fly without resetting the KV cache. Critical Windows directories and dangerous commands stay blocked in every mode.
-- **Chat workflow, rules, and skills:** Slash commands `/compact`, `/plan`, `/grill-me` (requirements interview), and rule/skill creation from chat. Supports global, project, and per-chat rules along with loadable skills. You can quote selected text into the reply box, leave comments on files open in the right pane, and roll back to any earlier message while optionally reverting file edits on disk.
-- **Context compaction and reasoning levels:** Long conversations are automatically summarized while keeping recent turns and the KV cache intact so the model retains context. Reasoning depth switches between `off`, `low`, `high`, and `xhigh`.
+- **Chat workflow, rules, and skills:** Slash commands `/compact`, `/plan`, `/grill-me`, and rule/skill creation from chat. Supports global, project, and per-chat rules along with loadable skills. You can quote selected text into the reply box, leave comments on files open in the right pane, and roll back to any earlier message while optionally reverting file edits on disk.
+- **Context compaction and reasoning levels:** Long conversations are automatically summarized while keeping recent turns and the KV cache intact so the model retains context. Reasoning depth switches between `off`, `low`, `high`, and `xhigh`, with live per-phase token counters for thinking, tool calls, and replies.
 
 ## System Requirements
 
@@ -46,6 +46,7 @@ Limitations: Windows x64 and NVIDIA GPUs (GTX 10-series and newer) only. Maxwell
 2. Run the installer. If Windows SmartScreen warns about an unsigned binary, click *More info -> Run anyway*.
 3. The installer detects your NVIDIA GPU and picks CUDA 13 (GTX 16 / RTX 20–50) or CUDA 12 (GTX 10-series).
 4. Download any compatible `Qwen4-35B-A3B` GGUF weights (for example [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) or another build on [Hugging Face](https://huggingface.co/models?search=Qwen4-35B-A3B+GGUF) — weights are not bundled with the installer) and launch **PolyStudio**. The first-run wizard scans your PC and asks for your model folder.
+5. Starting from **v1.1.0**, PolyStudio checks GitHub Releases automatically, verifies downloads by SHA-256, and offers one-click updates in the sidebar.
 
 ### Running from Source
 
@@ -67,8 +68,8 @@ Upstream PolyStrata engine docs are in `docs/` (see [docs/README.md](docs/README
 ## Repository Layout
 
 ```text
-chat_ui/          PolyStudio desktop client, UI, tools, access policy, and YourPC
-terminal/serve/   Local API server, tool loop, and context compaction
+chat_ui/          Desktop client, modular server/, config/, updater, UI assets, tools, and access policy
+terminal/serve/   Local API server, Lazy MCP hub, streaming parser, and context compaction
 engine/           PolyStrata C++/CUDA inference engine source
 installer/        Native PolyStudio.exe launcher, staging script, and Inno Setup script
 docs/polystudio/  PolyStudio documentation (EN / RU)
@@ -76,5 +77,5 @@ docs/polystudio/  PolyStudio documentation (EN / RU)
 
 ## License and Credits
 
-- **PolyStudio** (combined distribution, all PolyStudio files, and modifications in `terminal/serve/server.py` and `terminal/serve/mcp.py`) — **GNU AGPLv3**, see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Copyright (c) 2026 Akim Khokhlov.
+- **PolyStudio** (combined distribution, all PolyStudio files, and modifications in `terminal/serve/server.py`, `terminal/serve/mcp.py`, and `terminal/serve/frontend.py`) — **GNU AGPLv3**, see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Copyright (c) 2026 Akim Khokhlov.
 - **PolyStrata engine base** (`engine/` and `terminal/`) — **MIT License**, see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Upstream: [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata).

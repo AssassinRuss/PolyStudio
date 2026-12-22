@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Original PolyStrata code: Copyright (c) 2026 Niko1221, VecSzn and contributors (MIT License).
+# PolyStudio modifications and combined file: Copyright (c) 2026 Akim Khokhlov (GNU AGPLv3).
 """serve/frontend.py - plan v0.3 P8: the request/response layer between API clients and the engine.
 
 Everything here is text: no model, no GPU. The engine consumes token ids and produces text deltas; this module
@@ -2242,7 +2245,8 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 emit_raw_progress: bool = False):
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
@@ -2342,6 +2346,7 @@ class OutputParser:
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
         # nothing until the call is complete, which for a large file write can be many minutes.
         self.stream_tools = stream_tools
+        self.emit_raw_progress = emit_raw_progress
         # #804/#1058: calls found inside the reasoning wait here as [raw text, ToolCall | None] until the turn shows
         # they were acts: only whitespace (or more calls) after them, then the end of the turn or `</think>`.  The
         # reasoning text before them is tracked (code fence, inline code, current line) to tell an act from a quote.
@@ -2699,6 +2704,9 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self.sraw_sent = 0
+        self.sraw_header_sent = False
+        self.sraw_any = False
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
@@ -2914,6 +2922,8 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss, self.stype = "raw", self.sdeclared.get(pname)
+                        self.sraw_sent = 0
+                        self.sraw_header_sent = False
                 elif stripped.startswith("</function>"):
                     self.sp += len("</function>")
                     self.ss = "function_done"
@@ -2956,8 +2966,40 @@ class OutputParser:
                                 allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
                                 closer=self.scloser)
                 if end < 0:
+                    if self.emit_raw_progress and self.sraw_pname is not None and rest:
+                        closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                        safe = min(k for k in (rest.find(c) for c in closers) if k >= 0) if end == -2 \
+                            else len(rest) - self._hold(rest, closers)
+                        if safe > 0 and rest[safe - 1] == "\n":
+                            safe -= 1
+                        start = self.sraw_sent
+                        if start == 0 and safe > 0 and rest[0] == "\n":
+                            start = 1
+                        if safe > start:
+                            chunk = rest[start:safe]
+                            if not self.sraw_header_sent:
+                                sep = "" if (self.sfirst and not self.sraw_any) else ","
+                                chunk = sep + json.dumps(self.sraw_pname, ensure_ascii=False) + ":" + chunk
+                                self.sraw_header_sent = True
+                                self.sraw_any = True
+                            out.append(Event("tool_raw_delta", chunk, call=self.scall))
+                            self.sraw_sent = safe
                     return out
                 value = rest[:end]
+                if self.emit_raw_progress and self.sraw_pname is not None:
+                    tail_end = end - 1 if value.endswith("\n") else end
+                    start = self.sraw_sent
+                    if start == 0 and tail_end > 0 and rest[0] == "\n":
+                        start = 1
+                    if tail_end > start:
+                        chunk = rest[start:tail_end]
+                        if not self.sraw_header_sent:
+                            sep = "" if (self.sfirst and not self.sraw_any) else ","
+                            chunk = sep + json.dumps(self.sraw_pname, ensure_ascii=False) + ":" + chunk
+                            self.sraw_header_sent = True
+                            self.sraw_any = True
+                        out.append(Event("tool_raw_delta", chunk, call=self.scall))
+                    self.sraw_sent = end
                 if value.startswith("\n"):
                     value = value[1:]
                 if value.endswith("\n"):
@@ -2993,6 +3035,20 @@ class OutputParser:
             self.sfirst = False
         self.sheld = {}
         tail += "}"
+        if self.emit_raw_progress and self.sraw_any:
+            if self.ss == "raw" and self.sraw_pname is not None:
+                rem = self.buf[self.sp:]
+                start = self.sraw_sent
+                if start == 0 and rem.startswith("\n"):
+                    start = 1
+                rem_tail = rem[start:].rstrip("\n")
+                if rem_tail:
+                    if not self.sraw_header_sent:
+                        sep = "" if (self.sfirst and not self.sraw_any) else ","
+                        rem_tail = sep + json.dumps(self.sraw_pname, ensure_ascii=False) + ":" + rem_tail
+                        self.sraw_header_sent = True
+                    out.append(Event("tool_raw_delta", rem_tail, call=self.scall))
+            out.append(Event("tool_raw_end", "}", call=self.scall))
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
         return out
@@ -3714,10 +3770,11 @@ class JsonOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 emit_raw_progress: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, call_format=call_format, opened=opened,
-                         compact_think=compact_think)
+                         compact_think=compact_think, emit_raw_progress=emit_raw_progress)
 
 
 INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
@@ -3792,9 +3849,11 @@ class InklingOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "inkling", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "inkling", opened: bool = False, compact_think: bool = False,
+                 emit_raw_progress: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
-                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False)
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         emit_raw_progress=emit_raw_progress)
         self.ink = ""            # the text not read yet
         # between | header | reasoning | content | call.  `opened`: the prompt ended on INK_TEXT_OPEN (a reply that
         # must not think), so the reply starts inside its text block
@@ -3936,11 +3995,12 @@ class Hy4OutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 emit_raw_progress: bool = False):
         # (PolyStrata's server names every parser's call form and an opened reasoning block; the dialect turns Hy4's
         # tags into the function form, so this one always reads that form, as the Strata project's does)
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, emit_raw_progress=emit_raw_progress)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 

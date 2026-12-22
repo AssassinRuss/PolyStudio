@@ -73,6 +73,22 @@ _TRUSTED_READ_DIRS: tuple[Path, ...] = (
     (POLY_ROOT / "chat_ui" / "prompts").resolve(),
 )
 
+_APP_INSTALL_DIRS: tuple[Path, ...] = tuple(dict.fromkeys(
+    Path(p).resolve()
+    for p in (
+        os.environ.get("ProgramFiles") or r"C:\Program Files",
+        os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)",
+        os.path.join(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local"), "Programs"),
+        os.path.join(os.environ.get("ProgramData") or r"C:\ProgramData", "chocolatey", "bin"),
+    )
+    if p
+))
+
+_APP_PROBE_CMDS = frozenset({
+    "test-path", "get-command", "gcm", "where", "where.exe", "which",
+    "get-item", "gi", "get-childitem", "gci", "dir", "ls", "stat",
+})
+
 
 def normalize_access_scope(raw: Any, default: str = DEFAULT_ACCESS_SCOPE) -> str:
     s = str(raw or "").strip().lower().replace("_", "-")
@@ -800,6 +816,17 @@ def _is_trusted_read_path(p: Path | None) -> bool:
     return any(_is_under(p, td) for td in _TRUSTED_READ_DIRS)
 
 
+def _is_app_probe_path(p: Path | None) -> bool:
+    """Standard installed-app directories safe for existence/listing probes (Test-Path, Get-Command, dir)."""
+    if p is None or _is_secret_path(p):
+        return False
+    return any(_is_under(p, d) for d in _APP_INSTALL_DIRS)
+
+
+def _clean_path_str(raw: Any) -> str:
+    return str(raw or "").strip().strip('"').strip("'").strip()
+
+
 def _perimeter_roots(
     tool_ctx: dict[str, Any] | None,
     include_downloads: bool = False,
@@ -812,8 +839,8 @@ def _perimeter_roots(
     - scope='project': `[proj_root, chat_dir]` (or `[chat_dir]` if no project attached).
     """
     ctx = tool_ctx if isinstance(tool_ctx, dict) else {}
-    proj_raw = str(ctx.get("project_path") or "").strip()
-    chat_raw = str(ctx.get("chat_dir") or "").strip()
+    proj_raw = _clean_path_str(ctx.get("project_path"))
+    chat_raw = _clean_path_str(ctx.get("chat_dir"))
     proj_p: Path | None = None
     chat_p: Path | None = None
     if proj_raw:
@@ -1615,8 +1642,11 @@ def classify_shell_command(
                     continue
             # Strict perimeter on read-only path arguments when scope is chat/project
             if perimeter:
+                is_app_probe = (head in _APP_PROBE_CMDS or head_stem in _APP_PROBE_CMDS)
                 for ep in cand_paths:
                     if not _in_perimeter(ep, perimeter) and not _is_trusted_read_path(ep):
+                        if is_app_probe and _is_app_probe_path(ep):
+                            continue
                         d_dir = ep.parent if ep.is_file() else ep
                         _bump(
                             "readonly_outside",
@@ -1925,7 +1955,7 @@ def _evaluate_tool_call_impl(
     args = arguments if isinstance(arguments, dict) else {}
     ctx = tool_ctx if isinstance(tool_ctx, dict) else {}
     chat_id = str(ctx.get("chat_id") or "").strip()
-    raw_proj = str(ctx.get("project_path") or "").strip()
+    raw_proj = _clean_path_str(ctx.get("project_path"))
     has_proj = bool(raw_proj and Path(raw_proj).is_dir())
     raw_scope = scope if scope is not None else ctx.get("access_scope")
     m, sc = normalize_access_pair(mode, raw_scope, has_project=has_proj)

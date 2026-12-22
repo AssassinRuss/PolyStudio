@@ -9,14 +9,18 @@ Zero personal chats, logs, local paths, or model weights are included.
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 POLY_ROOT = Path(__file__).resolve().parent.parent
-STAGE = POLY_ROOT / "dist" / "stage"
+DIST_DIR = POLY_ROOT / "dist"
+STAGE = DIST_DIR / "stage"
 TMP_BUILD = POLY_ROOT / "_tmp_build"
 APP_VER_FILE = POLY_ROOT / "app_version.json"
 
@@ -24,7 +28,8 @@ SKIP_NAMES = {
     "__pycache__", ".git", ".webview_profile", ".diffs", ".tasks_state.json", "webchat.log",
     "native_app.log", "chats.json", "projects.json", "app_prefs.json", "pc_profile.json",
     "hw_snapshot.json", "window_state.json", ".active_chat_id", ".instance.json",
-    "customizations.json", "launch_qwen4.py",
+    "customizations.json", "launch_qwen4.py", "updater.log", "updater_prefs.json",
+    "_updates", "app_manifest.json",
 }
 SKIP_EXTS = {".pyc", ".pyo", ".log", ".tmp", ".pdb", ".bak_before_steer"}
 
@@ -109,6 +114,38 @@ def stage_app(ver_meta: dict) -> None:
     for doc_name in ("LICENSE", "THIRD_PARTY_LICENSES.md"):
         if (POLY_ROOT / doc_name).is_file():
             shutil.copy2(POLY_ROOT / doc_name, app_dst / doc_name)
+
+    # Write managed app file manifest so in-app delta updates can safely clean stale app files
+    rel_files = sorted(
+        fp.relative_to(app_dst).as_posix()
+        for fp in app_dst.rglob("*")
+        if fp.is_file()
+    )
+    rel_files.append("app_manifest.json")
+    rel_files = sorted(set(rel_files))
+    app_manifest = {
+        "app": ver_meta.get("app", "PolyStudio"),
+        "version": ver_meta.get("version", ""),
+        "engine_version": ver_meta.get("engine_version", ""),
+        "runtime_version": ver_meta.get("runtime_version", ""),
+        "files": rel_files,
+    }
+    (app_dst / "app_manifest.json").write_text(
+        json.dumps(app_manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # Build fast in-app delta update archive (dist/PolyStudio-App.zip) directly from dist/stage/app/
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    app_zip = DIST_DIR / "PolyStudio-App.zip"
+    if app_zip.exists():
+        app_zip.unlink()
+    with zipfile.ZipFile(app_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel in rel_files:
+            zf.write(app_dst / rel, arcname=rel)
+    zip_sha = sha256_file(app_zip)
+    zip_sz = app_zip.stat().st_size
+    print(f"   Built {app_zip.name}: {zip_sz / (1024 * 1024):.2f} MB ({zip_sz:,} B), sha256={zip_sha[:16]}…", flush=True)
 
 
 def stage_portable_python(ver_meta: dict) -> None:
@@ -243,12 +280,85 @@ def stage_cuda12(ver_meta: dict) -> None:
     print(f"   CUDA 12 DLLs copied: {copied}", flush=True)
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def dir_size_mb(p: Path) -> float:
     return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) / (1024 * 1024)
 
 
+def finalize_release_artifacts(ver_meta: dict) -> int:
+    """Write dist/release-manifest.json and dist/SHA256SUMS.txt after ISCC builds PolyStudio-Setup.exe."""
+    setup_exe = DIST_DIR / "PolyStudio-Setup.exe"
+    app_zip = DIST_DIR / "PolyStudio-App.zip"
+    missing = [p.name for p in (setup_exe, app_zip) if not p.is_file()]
+    if missing:
+        raise RuntimeError(f"Missing release artifact(s) in {DIST_DIR}: {', '.join(missing)}")
+
+    setup_sha = sha256_file(setup_exe)
+    setup_sz = setup_exe.stat().st_size
+    zip_sha = sha256_file(app_zip)
+    zip_sz = app_zip.stat().st_size
+
+    manifest = {
+        "app": ver_meta.get("app", "PolyStudio"),
+        "version": ver_meta.get("version", ""),
+        "engine_version": ver_meta.get("engine_version", ""),
+        "cuda12_engine_version": ver_meta.get("cuda12_engine_version", ""),
+        "runtime_version": ver_meta.get("runtime_version", ""),
+        "app_zip": {
+            "name": app_zip.name,
+            "sha256": zip_sha,
+            "size": zip_sz,
+        },
+        "setup_exe": {
+            "name": setup_exe.name,
+            "sha256": setup_sha,
+            "size": setup_sz,
+        },
+    }
+    manifest_fp = DIST_DIR / "release-manifest.json"
+    manifest_fp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_sha = sha256_file(manifest_fp)
+
+    sums_lines = [
+        f"{setup_sha}  {setup_exe.name}",
+        f"{zip_sha}  {app_zip.name}",
+        f"{manifest_sha}  {manifest_fp.name}",
+    ]
+    sums_fp = DIST_DIR / "SHA256SUMS.txt"
+    sums_fp.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+    print("\n=== FINALIZED RELEASE ARTIFACTS ===", flush=True)
+    print(f"  Version         : v{manifest['version']} (engine={manifest['engine_version']}, runtime={manifest['runtime_version']})", flush=True)
+    print(f"  PolyStudio-Setup.exe : {setup_sz / (1024 * 1024):.1f} MB ({setup_sz:,} B)  sha256={setup_sha}", flush=True)
+    print(f"  PolyStudio-App.zip   : {zip_sz / (1024 * 1024):.2f} MB ({zip_sz:,} B)  sha256={zip_sha}", flush=True)
+    print(f"  release-manifest.json: {manifest_fp.stat().st_size:,} B  sha256={manifest_sha}", flush=True)
+    print(f"  SHA256SUMS.txt       : written to {sums_fp}", flush=True)
+    return 0
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Stage PolyStudio installer assets and release metadata.")
+    ap.add_argument(
+        "--finalize",
+        action="store_true",
+        help="Compute SHA-256 and write dist/release-manifest.json + dist/SHA256SUMS.txt (run after ISCC).",
+    )
+    args = ap.parse_args()
+
     ver_meta = json.loads(APP_VER_FILE.read_text(encoding="utf-8"))
+    if args.finalize:
+        return finalize_release_artifacts(ver_meta)
+
     if STAGE.exists():
         print("Cleaning previous dist/stage...", flush=True)
         shutil.rmtree(STAGE)

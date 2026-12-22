@@ -48,7 +48,7 @@
   let state = loadState();
   let hostApi = null;
   let isOpen = false;
-  let activeSection = "appearance"; // "appearance" | "customizations" | "engine"
+  let activeSection = "appearance"; // "appearance" | "customizations" | "engine" | "updates"
   let previewOpen = false;
   let lastSyncedDark = null;
   let engineCfgFile = "";
@@ -833,7 +833,7 @@
       return `
         <div class="cust-create-bar">
           <input type="text" class="set-input${custCreateErr ? " cust-input-invalid" : ""}" id="cust-new-name" placeholder="${esc(isSkill ? (isRu ? "Латиницей (напр. win-debug)" : "Latin name (e.g. win-debug)") : (isRu ? "Латиницей (напр. my_style)" : "Latin name (e.g. my_style)"))}" autocomplete="off" spellcheck="false">
-          ${isSkill ? `<input type="text" class="set-input" id="cust-new-desc" placeholder="${esc(isRu ? "Когда применять этот навык (1 фраза)" : "When should Qwen4 use this skill (1 sentence)")}" autocomplete="off">` : ""}
+          ${isSkill ? `<input type="text" class="set-input" id="cust-new-desc" placeholder="${esc(isRu ? "Когда применять этот навык (1 фраза)" : "When should the agent use this skill (1 sentence)")}" autocomplete="off">` : ""}
           <button type="button" class="btn btn-primary btn-sm" id="cust-create-submit" data-create-kind="${esc(kind)}">${esc(t("dlg.create"))}</button>
           <button type="button" class="btn btn-sm" id="cust-create-cancel">${esc(t("dlg.cancel"))}</button>
           <div class="cust-create-err" id="cust-create-err"${custCreateErr ? "" : " hidden"}>${esc(custCreateErr)}</div>
@@ -1262,6 +1262,170 @@
         </div>
       </div>`;
 
+  function buildUpdatesSectionHtml() {
+    const upd = window.PolyUpdaterUI ? window.PolyUpdaterUI.getState() : {
+      status: "idle",
+      current_version: "1.1.0",
+      engine_version: "",
+      runtime_version: "",
+      latest_version: "",
+      kind: "",
+      size_bytes: 0,
+      downloaded_bytes: 0,
+      progress_pct: 0,
+      release_notes: "",
+      release_url: "https://github.com/AssassinRuss/PolyStudio/releases",
+      error: "",
+      auto_check: true,
+      auto_download_app_zip: true,
+      is_dev_repo: false,
+    };
+    const fmtB = (n) => (window.PolyUpdaterUI && typeof window.PolyUpdaterUI.fmtBytes === "function")
+      ? window.PolyUpdaterUI.fmtBytes(n)
+      : `${n || 0} B`;
+
+    const st = upd.status || "idle";
+    const curVer = upd.current_version || "1.1.0";
+    const latestVer = upd.latest_version || "";
+    const sizeStr = fmtB(upd.size_bytes);
+    const pct = Math.max(0, Math.min(100, Number(upd.progress_pct) || 0));
+
+    let bannerCls = "";
+    let statusTitle = t("upd.statusIdle");
+    let statusSub = `v${curVer}`;
+
+    if (st === "checking") {
+      statusTitle = t("upd.statusChecking");
+      statusSub = `v${curVer}`;
+    } else if (st === "up_to_date") {
+      statusTitle = t("upd.statusUpToDate");
+      statusSub = `PolyStudio v${curVer}`;
+    } else if (st === "available") {
+      bannerCls = "is-ready";
+      statusTitle = `PolyStudio v${latestVer}`;
+      if (upd.kind === "app_zip") {
+        statusSub = t("upd.statusAvailableApp", { ver: latestVer, size: sizeStr });
+      } else if (upd.kind === "setup_exe") {
+        statusSub = t("upd.statusAvailableSetup", { ver: latestVer, size: sizeStr });
+      } else {
+        statusSub = t("upd.statusAvailableManual", { ver: latestVer });
+      }
+    } else if (st === "downloading") {
+      bannerCls = "is-ready";
+      statusTitle = `PolyStudio v${latestVer}`;
+      statusSub = t("upd.statusDownloading", {
+        ver: latestVer,
+        pct,
+        got: fmtB(upd.downloaded_bytes),
+        total: sizeStr,
+      });
+    } else if (st === "ready") {
+      bannerCls = "is-ready";
+      statusTitle = `PolyStudio v${latestVer}`;
+      statusSub = t("upd.statusReady", { ver: latestVer });
+    } else if (st === "applying") {
+      bannerCls = "is-ready";
+      statusTitle = `PolyStudio v${latestVer}`;
+      statusSub = t("upd.statusApplying");
+    } else if (st === "error") {
+      bannerCls = "is-error";
+      statusTitle = t("upd.statusError", { err: upd.error || "error" });
+      statusSub = `PolyStudio v${curVer}`;
+    }
+
+    let actionBtns = "";
+    if (st === "ready") {
+      actionBtns += `<button type="button" class="upd-btn-pill-blue" id="set-upd-apply"${upd.is_dev_repo ? " disabled" : ""}>${esc(t("upd.btnRestart"))} →</button>`;
+    } else if (st === "available" && upd.kind && upd.kind !== "manual") {
+      const dlLbl = upd.kind === "setup_exe"
+        ? t("upd.btnDownloadSetup", { size: sizeStr })
+        : t("upd.btnDownload", { ver: latestVer });
+      actionBtns += `<button type="button" class="upd-btn-pill-blue" id="set-upd-download">${esc(dlLbl)}</button>`;
+    }
+    actionBtns += `<button type="button" class="btn btn-ghost btn-sm" id="set-upd-check"${(st === "checking" || st === "downloading" || st === "applying") ? " disabled" : ""}>${esc(st === "checking" ? t("upd.btnChecking") : t("upd.btnCheck"))}</button>`;
+    if (upd.release_url && /^https:\/\/github\.com\//i.test(String(upd.release_url).trim())) {
+      actionBtns += `<a class="btn btn-ghost btn-sm" href="${esc(upd.release_url)}" target="_blank" rel="noopener" style="text-decoration:none;">${esc(t("upd.btnOpenRelease"))}</a>`;
+    }
+
+    const notesHtml = upd.release_notes
+      ? ((hostApi && typeof hostApi.renderMarkdown === "function")
+          ? hostApi.renderMarkdown(upd.release_notes)
+          : `<pre style="white-space:pre-wrap;margin:0;font-family:inherit;">${esc(upd.release_notes)}</pre>`)
+      : "";
+
+    const engRtText = [
+      upd.engine_version ? `strata-poly ${upd.engine_version}` : "",
+      upd.runtime_version ? `Python ${upd.runtime_version}` : "",
+    ].filter(Boolean).join(" · ") || "—";
+
+    return `
+      <header class="set-content-head">
+        <div>
+          <h2 id="set-modal-heading">${esc(t("upd.heading"))}</h2>
+          <div class="set-content-sub">${esc(t("upd.subtitle"))}</div>
+        </div>
+        <button type="button" class="ag-icon-btn" id="set-btn-close" title="${esc(t("dlg.close"))}" aria-label="${esc(t("dlg.close"))}">✕</button>
+      </header>
+
+      <div class="set-scroll">
+        <div class="upd-status-banner ${bannerCls}">
+          <div class="upd-status-text" style="flex:1;">
+            <div class="upd-status-title">${esc(statusTitle)}</div>
+            <div class="upd-status-sub">${esc(statusSub)}</div>
+            ${st === "downloading" ? `<div class="upd-progress-track"><div class="upd-progress-fill" style="width:${pct}%;"></div></div>` : ""}
+          </div>
+          <div class="upd-actions-row">${actionBtns}</div>
+        </div>
+
+        ${upd.is_dev_repo ? `<div class="upd-dev-notice">${esc(t("upd.devRepoNotice"))}</div>` : ""}
+
+        <div class="set-group-label">${esc(t("upd.secStatus"))}</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-row-info">
+              <div class="set-row-title">${esc(t("upd.appVersion"))}</div>
+            </div>
+            <span class="upd-mono-pill">v${esc(curVer)}</span>
+          </div>
+          <div class="set-row">
+            <div class="set-row-info">
+              <div class="set-row-title">${esc(t("upd.engineRuntime"))}</div>
+            </div>
+            <span class="upd-mono-pill">${esc(engRtText)}</span>
+          </div>
+        </div>
+
+        <div class="set-group-label">${esc(t("upd.secPrefs"))}</div>
+        <div class="set-card">
+          <div class="set-row">
+            <div class="set-row-info">
+              <div class="set-row-title">${esc(t("upd.autoCheckLabel"))}</div>
+              <div class="set-row-desc">${esc(t("upd.autoCheckDesc"))}</div>
+            </div>
+            <div class="set-seg" role="group">
+              <button type="button" class="set-seg-btn${upd.auto_check ? " active" : ""}" data-upd-pref="auto_check" data-upd-val="1">${esc(t("upd.on"))}</button>
+              <button type="button" class="set-seg-btn${!upd.auto_check ? " active" : ""}" data-upd-pref="auto_check" data-upd-val="0">${esc(t("upd.off"))}</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-row-info">
+              <div class="set-row-title">${esc(t("upd.autoDlLabel"))}</div>
+              <div class="set-row-desc">${esc(t("upd.autoDlDesc"))}</div>
+            </div>
+            <div class="set-seg" role="group">
+              <button type="button" class="set-seg-btn${upd.auto_download_app_zip ? " active" : ""}" data-upd-pref="auto_download_app_zip" data-upd-val="1">${esc(t("upd.on"))}</button>
+              <button type="button" class="set-seg-btn${!upd.auto_download_app_zip ? " active" : ""}" data-upd-pref="auto_download_app_zip" data-upd-val="0">${esc(t("upd.off"))}</button>
+            </div>
+          </div>
+        </div>
+
+        ${notesHtml && latestVer ? `
+          <div class="set-group-label">${esc(t("upd.secNotes", { ver: latestVer }))}</div>
+          <div class="upd-notes-box msg-body">${notesHtml}</div>
+        ` : ""}
+      </div>`;
+  }
+
     root.innerHTML = `
       <div class="set-modal-shell" role="dialog" aria-modal="true" aria-labelledby="set-modal-heading">
         <aside class="set-nav">
@@ -1278,6 +1442,11 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             <span>${esc(t("set.advancedLink"))}</span>
           </button>
+          <button type="button" class="set-nav-item${activeSection === "updates" ? " active" : ""}" data-set-section="updates" id="set-nav-updates">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span>${esc(t("set.navUpdates"))}</span>
+            ${(window.PolyUpdaterUI && window.PolyUpdaterUI.hasBadge()) ? `<span class="set-nav-dot" aria-hidden="true"></span>` : ""}
+          </button>
           <div class="set-nav-spacer"></div>
           <button type="button" class="set-nav-shortcut" id="set-nav-yourpc">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
@@ -1290,7 +1459,9 @@
             ? buildEngineSectionHtml()
             : activeSection === "customizations"
               ? buildCustomizationsSectionHtml()
-              : appearanceHtml}
+              : activeSection === "updates"
+                ? buildUpdatesSectionHtml()
+                : appearanceHtml}
         </main>
       </div>`;
 
@@ -1332,7 +1503,10 @@
         custEditor = null;
         if (sec === "engine") fetchEngineConfig();
         else if (sec === "customizations") fetchCustomizations();
-        else renderModal();
+        else if (sec === "updates") {
+          renderModal();
+          if (window.PolyUpdaterUI) window.PolyUpdaterUI.refresh({ silent: true });
+        } else renderModal();
       });
     });
 
@@ -1742,19 +1916,53 @@
         renderModal({ scrollPreviewIntoView: previewOpen });
       });
     }
+
+    // Settings -> Updates handlers
+    const btnUpdCheck = document.getElementById("set-upd-check");
+    if (btnUpdCheck) {
+      btnUpdCheck.addEventListener("click", () => {
+        if (window.PolyUpdaterUI) window.PolyUpdaterUI.checkNow({ showToast: true });
+      });
+    }
+    const btnUpdDl = document.getElementById("set-upd-download");
+    if (btnUpdDl) {
+      btnUpdDl.addEventListener("click", () => {
+        if (window.PolyUpdaterUI) window.PolyUpdaterUI.downloadNow();
+      });
+    }
+    const btnUpdApply = document.getElementById("set-upd-apply");
+    if (btnUpdApply) {
+      btnUpdApply.addEventListener("click", () => {
+        if (window.PolyUpdaterUI) window.PolyUpdaterUI.applyNow();
+      });
+    }
+    root.querySelectorAll("[data-upd-pref]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.updPref;
+        const val = btn.dataset.updVal === "1";
+        if (key && window.PolyUpdaterUI) {
+          window.PolyUpdaterUI.setPrefs({ [key]: val });
+        }
+      });
+    });
   }
 
   function open(section = "appearance") {
     activeSection = section === "engine"
       ? "engine"
-      : (section === "customizations" ? "customizations" : "appearance");
+      : (section === "customizations"
+          ? "customizations"
+          : (section === "updates" ? "updates" : "appearance"));
     custCreateKind = null;
     custCreateErr = "";
     custEditor = null;
     isOpen = true;
     if (activeSection === "engine") fetchEngineConfig();
     else if (activeSection === "customizations") fetchCustomizations();
-    else renderModal();
+    else if (activeSection === "updates") {
+      renderModal();
+      if (window.PolyUpdaterUI) window.PolyUpdaterUI.refresh({ silent: true });
+    } else renderModal();
   }
 
   function close() {
@@ -1809,6 +2017,28 @@
     if (window.PolyI18n) {
       window.PolyI18n.onChange(() => {
         if (isOpen) renderModal();
+      });
+    }
+    if (window.PolyUpdaterUI && typeof window.PolyUpdaterUI.onChange === "function") {
+      window.PolyUpdaterUI.onChange(() => {
+        if (!isOpen) return;
+        if (activeSection === "updates") {
+          renderModal();
+        } else {
+          const navBtn = document.getElementById("set-nav-updates");
+          if (navBtn) {
+            const hasDot = !!navBtn.querySelector(".set-nav-dot");
+            const wantDot = window.PolyUpdaterUI.hasBadge();
+            if (wantDot && !hasDot) {
+              const dot = document.createElement("span");
+              dot.className = "set-nav-dot";
+              dot.setAttribute("aria-hidden", "true");
+              navBtn.appendChild(dot);
+            } else if (!wantDot && hasDot) {
+              navBtn.querySelector(".set-nav-dot").remove();
+            }
+          }
+        }
       });
     }
   }

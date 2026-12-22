@@ -7,11 +7,11 @@ The PolyStudio repository, modified derivative files, and installer distribution
 Copyright (c) 2026 Akim Khokhlov
 
 GNU AGPLv3 applies to:
-- `chat_ui/` — Windows 10/11 desktop app, WebView2 UI, local proxy, chat/project storage, 2-axis access policy, built-in tools, `YourPC` configurator, and rules/skills manager.
-- `installer/` — Win32 C++ launcher (`PolyStudio.exe`), staging script, and Inno Setup installer script.
+- `chat_ui/` — Windows 10/11 desktop app, WebView2 UI, modular local proxy (`server/`), hybrid auto-updater (`updater.py`), chat/project storage, 2-axis access policy, built-in tools, `YourPC` configurator (`config/`), and rules/skills manager.
+- `installer/` — Win32 C++ launcher (`PolyStudio.exe`), staging/release-manifest script, and Inno Setup installer script.
 - `terminal/serve/compactor.py` — automatic context compaction module.
 - `docs/polystudio/`, `README.md`, `README.ru.md`, `app_version.json`, and `start_qwen4_*.bat`.
-- PolyStudio modifications and combined derivative versions of `terminal/serve/server.py` and `terminal/serve/mcp.py`.
+- PolyStudio modifications and combined derivative versions of `terminal/serve/server.py`, `terminal/serve/mcp.py`, and `terminal/serve/frontend.py`.
 
 ## 2. PolyStrata Base — MIT License
 
@@ -46,7 +46,7 @@ Upstream repository: https://github.com/simplexai-labs/PolyStrata
 
 ## 3. Bundled Runtime & Third-Party Libraries (Windows Installer)
 
-`PolyStudio-Setup.exe` bundles the following unmodified third-party runtimes and libraries so the application runs out of the box without requiring system Python or CUDA Toolkit installation. Full license metadata (`*.dist-info`) is preserved inside `terminal\python\Lib\site-packages\`.
+`PolyStudio-Setup.exe` bundles the following unmodified third-party runtimes and libraries so the application runs without requiring system Python or CUDA Toolkit installation (the lightweight `PolyStudio-App.zip` delta archive contains only PolyStudio application files and no third-party runtimes). Full license metadata (`*.dist-info`) is preserved inside `terminal\python\Lib\site-packages\`.
 
 ### Python Runtime & Packages
 - **CPython 3.12 (standalone build)** & **`typing_extensions`** — Python Software Foundation License v2 (`PSF-2.0`)

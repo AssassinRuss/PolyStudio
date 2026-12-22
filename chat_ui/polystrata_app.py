@@ -36,6 +36,7 @@ if str(HERE) not in sys.path:
 
 import webview  # noqa: E402
 import pc_config  # noqa: E402
+import updater  # noqa: E402
 from chat_server import ChatProxyHandler, ENGINE_MGR, log  # noqa: E402
 
 
@@ -892,6 +893,8 @@ def main() -> int:
             if action == "flash":
                 flashed = _flash_window_taskbar(hwnd, count=int(payload.get("count") or 5))
                 return {"ok": True, "native": True, "flashed": flashed}
+            if action == "hwnd":
+                return {"ok": True, "native": True, "hwnd": hwnd}
             if action == "focus":
                 if _ACTIVE_WNDPROC_CB is not None:
                     user32.PostMessageW(hwnd, _WM_APP_WIN_FOCUS, 0, 0)
@@ -951,13 +954,19 @@ def main() -> int:
                     win.maximize()
                 except Exception:
                     pass
-            # Auto-start PolyStrata in background ONLY when PC profile & all 3 model files are valid
+            # Lazy-load architecture: never force-load the GPU model on startup.
+            # PolyStudio opens immediately at 0 MiB VRAM; the selected model loads on-demand
+            # when the user sends a message, runs an action, or clicks "Load model".
             setup_st = pc_config.validate_setup_state()
             if setup_st.get("ready"):
-                if not ENGINE_MGR.is_upstream_ready(args.host, args.port):
-                    threading.Thread(target=ENGINE_MGR.start, args=("auto", args.host, args.port), daemon=True).start()
+                log.info(
+                    "ENGINE_LAZY_STANDBY active_model=%s active_variant=%s (waiting for user message or Load model)",
+                    setup_st.get("active_model_id"),
+                    setup_st.get("active_variant_id"),
+                )
             else:
                 log.info("SETUP_GATE_ACTIVE reason=%s step=%s missing=%s", setup_st.get("reason"), setup_st.get("step"), setup_st.get("missing_models"))
+            updater.get_updater(log.info).start_background_checker()
 
         def on_maximized():
             with state_lock:

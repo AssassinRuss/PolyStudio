@@ -1,3 +1,4 @@
-### External Blender 5.x MCP (`blender__*`)
+### External Blender 5.x MCP (server: `blender` via `mcp_get_schema` / `mcp_call`)
+- External MCP tools are lazy-loaded to keep context lean: call `mcp_get_schema(server="blender", tools=[...])` to inspect parameter schemas before calling `mcp_call(server="blender", tool=..., arguments={...})`.
 - For fast, low-VRAM viewport checks during modeling, use `look(shading='material')` (or `'solid'`/`'wireframe'`) right after each major sub-assembly to catch orientation/placement issues early; reserve `'rendered'` for final lighting and shader checks.
 - **Blender 5.x API compatibility:** `Mesh.use_auto_smooth` is removed (use smooth shading, `Sharp` edges, or the Smooth by Angle modifier); set shader socket colors via `.default_value` (not `.color`); check `BMVert` connectivity via `len(v.link_faces)` / `v.is_valid` (not `.is_linked`); pass only schema-documented field names to `get_scene_info`.

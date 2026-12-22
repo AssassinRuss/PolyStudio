@@ -591,6 +591,11 @@ def _clean(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(name)) or "x"
 
 
+LAZY_SCHEMA_TOOL = "mcp_get_schema"
+LAZY_CALL_TOOL = "mcp_call"
+LAZY_GATEWAY_NAMES = frozenset({LAZY_SCHEMA_TOOL, LAZY_CALL_TOOL})
+
+
 class McpHub:
     """Every configured server, and the merged, namespaced tool list the model sees."""
 
@@ -714,6 +719,256 @@ class McpHub:
 
     def openai_tools(self) -> list[dict]:
         return [{"type": "function", "function": t} for t in self.template_tools()]
+
+    def lazy_index_lines(self, servers: list[str] | set[str] | tuple[str, ...] | None = None) -> list[str]:
+        """Compact 1-line-per-server tool-name index for Lazy MCP (~80-120 tok instead of full JSON schemas)."""
+        wanted = {str(x) for x in servers} if servers is not None else None
+        with self._hub_lock:
+            srv_list = [self.servers[k] for k in sorted(self.servers.keys())]
+        lines: list[str] = []
+        for s in srv_list:
+            if wanted is not None and s.name not in wanted:
+                continue
+            if s.status not in ("ready", "stopped"):
+                continue
+            names = [str(t.get("name") or "") for t in s.tools if isinstance(t, dict) and t.get("name")]
+            if names:
+                lines.append(f"- {s.name}: {', '.join(names)}")
+        return lines
+
+    def lazy_template_tools(
+        self,
+        exclude=(),
+        servers: list[str] | set[str] | tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        """Return 2 compact gateway tools (mcp_get_schema + mcp_call) listing all enabled external MCP tool names.
+
+        Keeps 100% of external MCP tools discoverable and callable while avoiding dumping multi-kilobyte
+        JSON schemas into every prompt (e.g. ~260 tokens vs ~9,100 tokens for Blender MCP).
+        """
+        self.routes(servers=servers)
+        lines = self.lazy_index_lines(servers=servers)
+        if not lines:
+            return []
+        out: list[dict] = []
+        if LAZY_SCHEMA_TOOL not in exclude:
+            out.append({
+                "name": LAZY_SCHEMA_TOOL,
+                "description": (
+                    "Read full JSON parameter schema & docs for lazy external MCP tools before calling mcp_call. "
+                    "External MCP servers & tools:\n" + "\n".join(lines)
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {"type": "string", "description": "MCP server name"},
+                        "tools": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Tool names to inspect (omit to list 1-line summaries)",
+                        },
+                    },
+                    "required": ["server"],
+                },
+            })
+        if LAZY_CALL_TOOL not in exclude:
+            out.append({
+                "name": LAZY_CALL_TOOL,
+                "description": (
+                    "Invoke a lazy external MCP tool by server and tool name. "
+                    "Call mcp_get_schema first when unsure about parameters."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {"type": "string", "description": "MCP server name"},
+                        "tool": {"type": "string", "description": "Tool name on that server"},
+                        "arguments": {"type": "object", "description": "Arguments matching the tool schema"},
+                    },
+                    "required": ["server", "tool"],
+                },
+            })
+        return out
+
+    def _find_server_and_tool(
+        self,
+        server_name: str,
+        tool_name: str = "",
+        allowed_servers: set[str] | None = None,
+    ) -> tuple[McpServer | None, str, dict | None, str]:
+        srv_raw = str(server_name or "").strip()
+        tl_raw = str(tool_name or "").strip()
+        # Accept legacy `server__tool` format gracefully in `tool`
+        if "__" in tl_raw:
+            pfx, rest = tl_raw.split("__", 1)
+            if not srv_raw or srv_raw.lower() == pfx.lower():
+                srv_raw = srv_raw or pfx
+                tl_raw = rest
+        with self._hub_lock:
+            srv_map = dict(self.servers)
+        allowed = {str(x) for x in allowed_servers} if allowed_servers is not None else None
+        active_names = [
+            k for k in sorted(srv_map.keys())
+            if (allowed is None or k in allowed) and srv_map[k].status in ("ready", "stopped")
+        ]
+        s_obj = srv_map.get(srv_raw)
+        if s_obj is None and srv_raw:
+            for k in active_names:
+                if k.lower() == srv_raw.lower():
+                    s_obj = srv_map[k]
+                    break
+        if s_obj is None and not srv_raw and len(active_names) == 1:
+            s_obj = srv_map[active_names[0]]
+        if s_obj is None or (allowed is not None and s_obj.name not in allowed) or s_obj.status not in ("ready", "stopped"):
+            avail = ", ".join(active_names) if active_names else "none"
+            return None, tl_raw, None, f"error: unknown or disabled MCP server {srv_raw!r} (available: {avail})"
+        if not tl_raw:
+            return s_obj, "", None, ""
+        for td in s_obj.tools:
+            if isinstance(td, dict) and td.get("name") == tl_raw:
+                return s_obj, tl_raw, td, ""
+        # Case-insensitive fallback
+        tl_low = tl_raw.lower()
+        for td in s_obj.tools:
+            if isinstance(td, dict) and str(td.get("name") or "").lower() == tl_low:
+                return s_obj, str(td["name"]), td, ""
+        known = [str(td.get("name") or "") for td in s_obj.tools if isinstance(td, dict) and td.get("name")]
+        return s_obj, tl_raw, None, f"error: server {s_obj.name!r} has no tool {tl_raw!r} (available: {', '.join(known)})"
+
+    def resolve_lazy_target(
+        self,
+        arguments: dict | None,
+        allowed_servers: set[str] | None = None,
+    ) -> tuple[McpServer | None, str, dict | None, dict, str]:
+        """Parse mcp_call arguments into (server_obj, tool_name, tool_meta, inner_args, error_text)."""
+        args = arguments if isinstance(arguments, dict) else {}
+        srv_name = str(args.get("server") or "").strip()
+        tl_name = str(args.get("tool") or args.get("name") or "").strip()
+        inner = args.get("arguments")
+        if isinstance(inner, str):
+            try:
+                parsed = json.loads(inner)
+                inner = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                inner = {}
+        elif not isinstance(inner, dict):
+            # If the model passed extra top-level keys instead of nesting in `arguments`, preserve them cleanly
+            extra = {k: v for k, v in args.items() if k not in ("server", "tool", "name", "arguments")}
+            inner = extra
+        if not tl_name:
+            return None, "", None, {}, "error: mcp_call requires 'server' and 'tool'"
+        s_obj, real_tl, tmeta, err = self._find_server_and_tool(srv_name, tl_name, allowed_servers=allowed_servers)
+        return s_obj, real_tl, tmeta, inner, err
+
+    def get_schema_call(
+        self,
+        arguments: dict | None,
+        allowed_servers: set[str] | None = None,
+    ) -> dict:
+        """Execute lazy mcp_get_schema instantaneously in RAM (0 ms, read-only)."""
+        t0 = time.monotonic()
+        args = arguments if isinstance(arguments, dict) else {}
+        srv_raw = str(args.get("server") or "").strip()
+        req_tools = args.get("tools")
+        if req_tools is None and args.get("tool"):
+            req_tools = [args.get("tool")]
+        elif isinstance(req_tools, str):
+            req_tools = [x.strip() for x in req_tools.split(",") if x.strip()]
+        elif not isinstance(req_tools, list):
+            req_tools = []
+
+        s_obj, _, _, err = self._find_server_and_tool(srv_raw, "", allowed_servers=allowed_servers)
+        if err or s_obj is None:
+            text = err or "error: MCP server not found"
+            return {"server": srv_raw or "mcp", "tool": LAZY_SCHEMA_TOOL, "ok": False, "text": text,
+                    "chars": len(text), "truncated": False, "ms": int((time.monotonic() - t0) * 1000)}
+
+        if not req_tools:
+            lines = [f"# {s_obj.name} ({len(s_obj.tools)} tools — pass tools=[...] to read full JSON schema):"]
+            for td in s_obj.tools:
+                if not isinstance(td, dict) or not td.get("name"):
+                    continue
+                first_line = str(td.get("description") or td.get("title") or "").strip().splitlines()
+                brief = (first_line[0][:140] if first_line else "")
+                lines.append(f"- {td['name']}: {brief}")
+            text = "\n".join(lines)
+            ok = True
+        else:
+            found_items: list[dict] = []
+            missing: list[str] = []
+            by_name = {str(td.get("name")): td for td in s_obj.tools if isinstance(td, dict) and td.get("name")}
+            by_low = {k.lower(): k for k in by_name}
+            for raw_t in req_tools:
+                tn = str(raw_t or "").strip()
+                if "__" in tn:
+                    pfx, rest = tn.split("__", 1)
+                    if pfx.lower() == s_obj.name.lower():
+                        tn = rest
+                real = tn if tn in by_name else by_low.get(tn.lower())
+                if real and real in by_name:
+                    td = by_name[real]
+                    schema = td.get("inputSchema") if isinstance(td.get("inputSchema"), dict) else {"type": "object", "properties": {}}
+                    found_items.append({
+                        "server": s_obj.name,
+                        "tool": real,
+                        "description": str(td.get("description") or td.get("title") or ""),
+                        "parameters": schema,
+                    })
+                elif tn:
+                    missing.append(tn)
+            payload: dict = {"server": s_obj.name, "schemas": found_items}
+            if missing:
+                payload["not_found"] = missing
+                payload["available_tools"] = list(by_name.keys())
+            text = json.dumps(payload, ensure_ascii=False, indent=1)
+            ok = bool(found_items)
+            if not ok:
+                text = "error: " + text
+
+        cap = int(self.settings["max_result_chars"])
+        full = len(text)
+        if cap > 0 and full > cap:
+            text = text[:cap] + f"\n\n[... truncated: {full:,} chars total]"
+        return {
+            "server": s_obj.name,
+            "tool": LAZY_SCHEMA_TOOL,
+            "ok": ok,
+            "text": text,
+            "chars": full,
+            "truncated": cap > 0 and full > cap,
+            "ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    def call_lazy(
+        self,
+        arguments: dict | None,
+        cancel: threading.Event | None = None,
+        allowed_servers: set[str] | None = None,
+    ) -> dict:
+        """Execute lazy mcp_call(server, tool, arguments) by routing to the real MCP server."""
+        s_obj, real_tl, tmeta, inner_args, err = self.resolve_lazy_target(arguments, allowed_servers=allowed_servers)
+        if err or s_obj is None or tmeta is None:
+            text = err or "error: invalid mcp_call target"
+            return {
+                "server": s_obj.name if s_obj else str((arguments or {}).get("server") or "mcp"),
+                "tool": real_tl or LAZY_CALL_TOOL,
+                "ok": False,
+                "text": text,
+                "chars": len(text),
+                "truncated": False,
+                "ms": 0,
+            }
+        routes = self.routes(servers=[s_obj.name])
+        route_name = next((rn for rn, (srv, tl) in routes.items() if srv is s_obj and tl == real_tl), None)
+        if not route_name:
+            route_name = f"{_clean(s_obj.name)}__{_clean(real_tl)}"[:64]
+        res = self.call(route_name, inner_args, cancel)
+        if not res.get("ok") and isinstance(res.get("text"), str):
+            low_e = res["text"].lower()
+            if any(k in low_e for k in ("validation error", "unexpected keyword", "missing required", "invalid params", "field required")):
+                res["text"] += f"\nHint: call mcp_get_schema(server={s_obj.name!r}, tools=[{real_tl!r}]) to inspect exact parameters."
+                res["chars"] = len(res["text"])
+        return res
 
     def call(self, name: str, arguments: dict, cancel: threading.Event | None = None) -> dict:
         """Run one tool -> {"ok", "text" (what the model reads, capped), "chars" (its full length), "truncated",

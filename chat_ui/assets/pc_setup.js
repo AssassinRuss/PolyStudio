@@ -7,11 +7,43 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const FALLBACK_MODEL_CATALOG = [
+    {
+      id: "qwen4-35b-a3b",
+      family_id: "qwen",
+      family_label: "Qwen",
+      generation_id: "qwen4",
+      generation_label: "Qwen4",
+      label: "Qwen4-35B-A3B",
+      short_label: "Qwen4",
+      arch: "qwen4exp",
+      has_ngram: true,
+      ngram_optional: false,
+      has_vision: true,
+      vision_optional: true,
+      supported_kv: ["nvfp4", "q8_0", "fp16"],
+      ctx_min: 65536,
+      ctx_max: 1048576,
+    },
+  ];
+
   let hostApi = null;
   let setupState = null;
   let draftProfile = null;
-  let draftModels = { qwen4: "", ngram: "", mmproj: "" };
-  let draftProbes = { qwen4: null, ngram: null, mmproj: null };
+  let draftModelId = "qwen4-35b-a3b";
+  let draftVariantId = ""; // saved variant id OR "__new__"
+  let draftCustomLabel = "";
+  let draftModels = { model: "", ngram: "", mmproj: "" };
+  let draftProbes = { model: null, ngram: null, mmproj: null };
+  let draftModelsById = {};
+  let draftProbesById = {};
+  let draftModelSettingsById = {};
+  let draftVariantsCache = {}; // variantKey -> { models, probes, settings, custom_label }
+  let lastScanCandidates = []; // list of main model probes found in last folder scan for draftModelId
+  let initialActiveCtx = { coding: 131072, blender3d: 131072 };
+  let initialActiveCtxOverride = { coding: null, blender3d: null };
+  let draftContextChoice = "keep"; // "keep" | "auto"
+  let missingPromptCtx = null; // null | { brokenActive?: obj, fromChat?: bool, modelId?: str, variantId?: str }
   let lastPreview = null;
   let modalMode = null; // "wizard" | "pc" | "models" | null
   let wizardStep = 1;
@@ -19,6 +51,141 @@
   let draftVramFree = { coding: null, blender3d: null };
   let draftContext = { coding: null, blender3d: null };
   let activeEngineMode = "coding";
+
+  function showContextChoice() {
+    return modalMode === "models" && !!(setupState && setupState.configured);
+  }
+
+  function getActiveModeKey() {
+    return activeEngineMode === "blender3d" ? "blender3d" : "coding";
+  }
+
+  function getAllSavedVariants() {
+    return (setupState && Array.isArray(setupState.variants)) ? setupState.variants : [];
+  }
+
+  function getVariantsForCoreModel(modelId) {
+    const mid = modelId || draftModelId;
+    return getAllSavedVariants().filter((v) => v && v.model_id === mid);
+  }
+
+  function getConfiguredVariantInfo(variantId, modelId) {
+    const list = (setupState && Array.isArray(setupState.configured_variants)) ? setupState.configured_variants : [];
+    if (variantId && variantId !== "__new__") {
+      const exact = list.find((v) => v && v.id === variantId);
+      if (exact) return exact;
+    }
+    const mid = modelId || draftModelId;
+    return list.find((v) => v && v.model_id === mid && v.active) || list.find((v) => v && v.model_id === mid) || null;
+  }
+
+  function getConfiguredModelInfo(modelId) {
+    return getConfiguredVariantInfo(draftVariantId, modelId);
+  }
+
+  function getDraftVariantCacheKey(modelId = draftModelId, variantId = draftVariantId) {
+    return (variantId && variantId !== "__new__") ? variantId : `__new__:${modelId}`;
+  }
+
+  function clampCtxForSpec(val, spec) {
+    const s = spec || getModelSpec();
+    const lo = Number(s.ctx_min) || 65536;
+    const hi = Number(s.ctx_max) || 262144;
+    const aligned = Math.round((Number(val) || lo) / 1024) * 1024;
+    return Math.max(lo, Math.min(hi, aligned));
+  }
+
+  function getClampedKeepContext(spec) {
+    const s = spec || getModelSpec();
+    const savedCfg = getConfiguredVariantInfo(draftVariantId, s.id);
+    if (savedCfg) {
+      return {
+        coding: clampCtxForSpec(savedCfg.ctx_coding, s),
+        blender3d: clampCtxForSpec(savedCfg.ctx_blender, s),
+      };
+    }
+    return {
+      coding: clampCtxForSpec(initialActiveCtx.coding, s),
+      blender3d: clampCtxForSpec(initialActiveCtx.blender3d, s),
+    };
+  }
+
+  function getDefaultContextChoiceForModel() {
+    // On re-opening Model Configuration, default to keeping the user's current context;
+    // on first-run wizard, auto-calculate context.
+    return showContextChoice() ? "keep" : "auto";
+  }
+
+  function applyContextChoiceToDraftProfile() {
+    if (!draftProfile) return;
+    if (!showContextChoice() || draftContextChoice === "auto") {
+      draftProfile.max_context_override = { coding: null, blender3d: null };
+      return;
+    }
+    const keepCtx = getClampedKeepContext(getModelSpec());
+    draftProfile.max_context_override = {
+      coding: keepCtx.coding,
+      blender3d: keepCtx.blender3d,
+    };
+  }
+
+  function formatCtxSingle(val) {
+    const unit = isRu() ? "ток." : "tok";
+    if (!val) return "…";
+    return `${fmtInt(val)} ${unit}`;
+  }
+
+  function getModelCatalog() {
+    const cat = setupState && Array.isArray(setupState.model_catalog) && setupState.model_catalog.length
+      ? setupState.model_catalog
+      : FALLBACK_MODEL_CATALOG;
+    return cat;
+  }
+
+  function getModelSpec(modelId) {
+    const cat = getModelCatalog();
+    const id = modelId || draftModelId || (setupState && setupState.active_model_id) || "qwen4-35b-a3b";
+    return cat.find((m) => m.id === id) || cat[0];
+  }
+
+  function getVisibleRoles(spec) {
+    const s = spec || getModelSpec();
+    const out = ["model"];
+    if (s.has_ngram) out.push("ngram");
+    if (s.has_vision !== false) out.push("mmproj");
+    return out;
+  }
+
+  function makeEmptyOptionalProbe() {
+    return { path: "", exists: false, valid: true, optional: true, role: "empty", error: "", error_en: "" };
+  }
+
+  function normalizeClientModels(raw, spec) {
+    const s = spec || getModelSpec();
+    const src = raw && typeof raw === "object" ? raw : {};
+    const m = cleanPathInput(src.model != null ? src.model : (src.qwen4 || ""));
+    const n = s.has_ngram ? cleanPathInput(src.ngram || "") : "";
+    const v = cleanPathInput(src.mmproj || "");
+    return { model: m, qwen4: m, ngram: n, mmproj: v };
+  }
+
+  function normalizeClientProbes(raw, modelsObj, spec) {
+    const s = spec || getModelSpec();
+    const src = raw && typeof raw === "object" ? raw : {};
+    const mProbe = src.model || src.qwen4 || null;
+    const nProbe = s.has_ngram ? (src.ngram || null) : makeEmptyOptionalProbe();
+    const vProbe = src.mmproj || (modelsObj.mmproj ? null : makeEmptyOptionalProbe());
+    return { model: mProbe, qwen4: mProbe, ngram: nProbe, mmproj: vProbe };
+  }
+
+  function canRemoveDraftModel() {
+    if (modalMode !== "models" || !setupState || !setupState.configured) return false;
+    if (!draftVariantId || draftVariantId === "__new__") return false;
+    const savedVars = getAllSavedVariants();
+    if (!savedVars.some((v) => v && v.id === draftVariantId)) return false;
+    const configured = Array.isArray(setupState.configured_variants) ? setupState.configured_variants : [];
+    return configured.some((v) => v && v.id !== draftVariantId);
+  }
 
   const esc = (s) =>
     String(s == null ? "" : s)
@@ -440,7 +607,7 @@
         <div class="ypc-bar-row">
           <div class="ypc-bar-left">
             <span class="badge badge-warn">${esc(isRu() ? "Не настроено" : "Not configured")}</span>
-            <span class="ypc-bar-text">${esc(isRu() ? "Укажите конфигурацию ПК и 3 файла модели Qwen4 для запуска движка." : "Select your PC configuration and 3 Qwen4 GGUF files to start the engine.")}</span>
+            <span class="ypc-bar-text">${esc(isRu() ? "Укажите конфигурацию ПК и файлы модели для запуска движка." : "Select your PC configuration and model GGUF files to start the engine.")}</span>
           </div>
           <div class="ypc-bar-actions">
             <button type="button" class="btn btn-primary" id="ypc-btn-open-wizard">${esc(isRu() ? "Настроить сейчас" : "Configure now")}</button>
@@ -470,8 +637,12 @@
       : `${prof.ram_gb} ${gU} ${prof.ram_type} ${prof.ram_channels}ch`;
     const kvBadge = `KV: ${plan.kv}`;
     const ctxBadge = `${fmtInt(plan.max_context)} ${t("ypc.ctxTokUnit")}`;
-    const quantBadge = plan.quant ? `Qwen4 ${plan.quant}` : "Qwen4";
+    const modelShort = plan.model_short_label || (setupState.model_spec && setupState.model_spec.short_label) || "Qwen4";
+    const quantBadge = plan.quant ? `${modelShort} ${plan.quant}` : modelShort;
     const cudaBadge = `CUDA ${plan.cuda}`;
+    const visChipTxt = plan.vision_enabled === false
+      ? (isRu() ? "Vision: выкл" : "Vision: off")
+      : (plan.vision_gpu ? "Vision: GPU (elastic)" : "Vision: CPU");
     const dispMatchesScan = snap && Boolean(snap.display_on_dgpu) === Boolean(prof.display_on_dgpu);
     let dispBadge = prof.display_on_dgpu
       ? (isRu() ? "Экран на dGPU" : "Display on dGPU")
@@ -524,8 +695,8 @@
           ${storBadge ? `<span class="ypc-chip">${esc(storBadge)}</span>` : ""}
           <span class="ypc-chip">${esc(kvBadge)}</span>
           <span class="ypc-chip">${esc(ctxBadge)}</span>
-          <span class="ypc-chip">PLE: SSD Direct</span>
-          <span class="ypc-chip">Vision: ${plan.vision_gpu ? "GPU (elastic)" : "CPU"}</span>
+          ${plan.ple_direct ? `<span class="ypc-chip">PLE: SSD Direct</span>` : ""}
+          <span class="ypc-chip">${esc(visChipTxt)}</span>
         </div>
         ${hwChangeHtml}
         ${liveWarnHtml}
@@ -604,7 +775,7 @@
 
   function isEngineRunningNow() {
     const es = setupState && setupState.engine_status;
-    if (es && (es.ready || es.starting)) return true;
+    if (es && (es.starting || (es.ready && es.loaded !== false))) return true;
     const pill = $("state-pill");
     if (pill && pill.dataset.state && !["offline", "unloaded"].includes(pill.dataset.state)) return true;
     return false;
@@ -1163,7 +1334,7 @@
     const { ok, data } = await apiJson("/local-preview-config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ profile: draftProfile, models: draftModels }),
+      body: JSON.stringify({ profile: draftProfile, models: draftModels, model_id: draftModelId }),
     });
     if (ok && data && data.ok) {
       lastPreview = data;
@@ -1178,23 +1349,24 @@
 
   function syncModalActionButtons() {
     const engineOk = !lastPreview || !lastPreview.coding || !!lastPreview.coding.engine_installed;
-    const allInputsNonEmpty = ["qwen4", "ngram", "mmproj"].every((role) => {
-      const inp = $(`pc-m-${role}`);
-      return inp ? cleanPathInput(inp.value).length > 0 : Boolean(draftModels[role]);
-    });
-    const hasPendingInput = ["qwen4", "ngram", "mmproj"].some((role) => {
+    const roles = getVisibleRoles();
+    const mainInp = $("pc-m-model");
+    const ngramInp = $("pc-m-ngram");
+    const mainNonEmpty = mainInp ? cleanPathInput(mainInp.value).length > 0 : Boolean(draftModels.model);
+    const ngramNonEmpty = ngramInp ? cleanPathInput(ngramInp.value).length > 0 : Boolean(draftModels.ngram);
+    const hasPendingInput = roles.some((role) => {
       const inp = $(`pc-m-${role}`);
       return inp && cleanPathInput(inp.value) !== (draftModels[role] || "");
     });
-    const modelsReady = allModelsValid() || (allInputsNonEmpty && hasPendingInput);
+    const modelsReady = allModelsValid() || (mainNonEmpty && ngramNonEmpty && hasPendingInput);
 
     const wizFin = $("pc-wiz-finish");
     if (wizFin) wizFin.disabled = !(modelsReady && engineOk);
     const btnSave = $("pc-btn-save");
-    if (btnSave) btnSave.disabled = !engineOk;
+    if (btnSave) btnSave.disabled = modalMode === "models" ? !(modelsReady && engineOk) : !engineOk;
     const btnApply = $("pc-btn-apply-restart");
     if (btnApply) {
-      btnApply.disabled = modalMode === "models" ? !modelsReady : !engineOk;
+      btnApply.disabled = modalMode === "models" ? !(modelsReady && engineOk) : !engineOk;
     }
   }
 
@@ -1207,8 +1379,11 @@
       return;
     }
     const ru = isRu();
-    const c = lastPreview.coding;
-    const b = lastPreview.blender3d;
+    const mKey = getActiveModeKey();
+    const c = (mKey === "blender3d" && lastPreview.blender3d) ? lastPreview.blender3d : lastPreview.coding;
+    const b = (mKey === "blender3d" && lastPreview.blender3d) ? lastPreview.coding : lastPreview.blender3d;
+    const altLbl = mKey === "blender3d" ? "Coding" : "Blender";
+    const spec = getModelSpec(c.model_id || draftModelId);
     const warnsList = (!ru && Array.isArray(c.warnings_en) && c.warnings_en.length) ? c.warnings_en : (c.warnings || []);
     const summaryList = (!ru && Array.isArray(c.summary_en) && c.summary_en.length) ? c.summary_en : (c.summary || []);
     const warns = warnsList.map((w) => `<div class="pc-warn-item">⚠ ${esc(w)}</div>`).join("");
@@ -1216,15 +1391,19 @@
     const cudaTag = `<span class="badge ${c.engine_installed ? "badge-ok" : "badge-err"}">CUDA ${esc(c.cuda)}</span>`;
 
     const blenderResDiff = b && (b.vram_reserve_mib !== c.vram_reserve_mib || !!b.vram_physical !== !!c.vram_physical)
-      ? ` (Blender: ${esc(b.vram_reserve_mib)}${b.vram_physical ? " phys" : " dxgi"})`
+      ? ` (${altLbl}: ${esc(b.vram_reserve_mib)}${b.vram_physical ? " phys" : " dxgi"})`
       : "";
     const draftTag = (c.draft_vocab_file && c.draft_head_q4)
       ? `<code>draft:cyr+q4</code>`
       : (c.draft_head_q4 ? `<code>draft:q4</code>` : (c.draft_vocab_file ? `<code>draft:cyr</code>` : ""));
+    const visionTag = c.vision_enabled === false
+      ? `<code>vision:off</code>`
+      : `<code>vision:${c.vision_gpu ? "gpu(elastic)" : "cpu"}</code>`;
+    const headModelTxt = [spec.short_label, c.quant].filter(Boolean).join(" ");
 
     box.innerHTML = `
       <div class="pc-prev-head">
-        <span>${esc(isRu() ? "Расчётные параметры движка" : "Computed Engine Parameters")} (${esc(c.quant || "Qwen4")})</span>
+        <span>${esc(isRu() ? "Расчётные параметры движка" : "Computed Engine Parameters")} (${esc(headModelTxt || spec.label)})</span>
         ${cudaTag}
       </div>
       <div class="pc-prev-lines">${lines}</div>
@@ -1233,15 +1412,16 @@
         <code>--max-context ${esc(c.max_context)}</code>
         ${c.vram_physical ? `<code>--vram-physical</code>` : `<code>vram:dxgi</code>`}
         <code>--vram-reserve-mib ${esc(c.vram_reserve_mib)}${blenderResDiff}</code>
-        <code>--ram-experts-mib ${esc(c.ram_experts_mib)}${b && b.ram_experts_mib !== c.ram_experts_mib ? ` (Blender: ${esc(b.ram_experts_mib)})` : ""}</code>
+        <code>--ram-experts-mib ${esc(c.ram_experts_mib)}${b && b.ram_experts_mib !== c.ram_experts_mib ? ` (${altLbl}: ${esc(b.ram_experts_mib)})` : ""}</code>
         ${c.cold_pool ? `<code>STRATA_COLD_POOL=1</code>` : ""}
         ${c.checkpoint_dtype ? `<code>ckpt:${esc(c.checkpoint_dtype)} (${esc(c.prompt_cache)}×${esc(c.prompt_cache_every)})</code>` : ""}
-        ${c.ple_direct ? `<code>--ple-direct</code>` : `<code>--ple-mmap</code>`}
+        ${c.ple_direct ? `<code>--ple-direct</code>` : ""}
         ${draftTag}
         <code>--threads ${esc(c.threads)}</code>
-        <code>vision:${c.vision_gpu ? "gpu(elastic)" : "cpu"}</code>
+        ${visionTag}
       </div>
       ${warns ? `<div class="pc-warn-list">${warns}</div>` : ""}`;
+    syncContextChoiceDom();
     syncModalActionButtons();
   }
 
@@ -1271,10 +1451,6 @@
       .join("");
 
     const showSwapBlock = p.vram_gb >= 16;
-    const famObj = fams.find((f) => f.id === p.gpu_family);
-    const canNvfp4 = famObj ? !!famObj.supports_nvfp4_kv : true;
-    const curKv = p.kv_override || "auto";
-
     const hwSnap = (setupState && setupState.hw_snapshot) || null;
 
     return `
@@ -1331,21 +1507,6 @@
           </div>
         </div>
 
-        <div class="pc-field">
-          <div class="pc-field-label">${esc(ru ? "Формат KV-кэша (q4_0 запрещён для Qwen4)" : "KV Cache Format (q4_0 disabled for Qwen4)")}</div>
-          <div class="pc-pill-row">
-            <button type="button" class="pc-pill${curKv === "auto" ? " active" : ""}" data-pc-field="kv_override" data-val="auto">${esc(ru ? "Авто" : "Auto")}</button>
-            ${canNvfp4 ? `<button type="button" class="pc-pill${curKv === "nvfp4" ? " active" : ""}" data-pc-field="kv_override" data-val="nvfp4">nvfp4 (SM80+)</button>` : ""}
-            <button type="button" class="pc-pill${curKv === "q8_0" ? " active" : ""}" data-pc-field="kv_override" data-val="q8_0">q8_0</button>
-            <button type="button" class="pc-pill${curKv === "fp16" ? " active" : ""}" data-pc-field="kv_override" data-val="fp16">fp16</button>
-          </div>
-          <div class="pc-field-hint">${esc(
-            canNvfp4
-              ? (ru ? "Для RTX 30/40/50 авто ставит nvfp4 (экономия 47% KV без просадки качества) или q8_0." : "For RTX 30/40/50, Auto picks nvfp4 (47% smaller KV cache) or q8_0 when plenty of VRAM is available.")
-              : (ru ? "Для Turing/Pascal (SM61/SM75) используется точный q8_0 (nvfp4 требует Ampere+)." : "Turing and Pascal GPUs (SM61/SM75) use q8_0 (nvfp4 requires Ampere RTX 30+).")
-          )}</div>
-        </div>
-
         <label class="pc-check-row">
           <input type="checkbox" id="pc-chk-dgpu" ${p.display_on_dgpu ? "checked" : ""}>
           <span>${esc(ru ? "Монитор подключён к дискретной видеокарте (обычный ПК / десктоп)." : "Display is connected to the discrete GPU (typical desktop PC).")} <span class="pc-field-hint">${esc(ru ? "Сними, если это ноутбук с гибридной графикой (экран на iGPU)." : "Uncheck on a hybrid-graphics laptop where the screen runs on the iGPU.")}</span></span>
@@ -1355,15 +1516,26 @@
       <div class="pc-preview-box" id="pc-preview-box"></div>`;
   }
 
-  function renderModelRowHtml(role, title, hint) {
+  function renderModelRowHtml(role, title, hint, opts = {}) {
     const ru = isRu();
     const gU = unitGib();
+    const optional = !!opts.optional;
+    const emptyOptText = opts.emptyText || (ru ? "Опционально" : "Optional");
+    const placeholder = opts.placeholder || `C:\\path\\to\\${role}.gguf`;
     const val = draftModels[role] || "";
     const pr = draftProbes[role];
-    let statusHtml = `<span class="pc-mstat pc-mstat-empty">${esc(ru ? "Не выбран" : "Not selected")}</span>`;
+    let statusHtml = optional
+      ? `<span class="pc-mstat pc-mstat-opt">${esc(emptyOptText)}</span>`
+      : `<span class="pc-mstat pc-mstat-empty">${esc(ru ? "Не выбран" : "Not selected")}</span>`;
     let rowCls = "";
-    if (pr) {
-      if (pr.valid) {
+    if (!val && optional) {
+      statusHtml = `<span class="pc-mstat pc-mstat-opt">${esc(emptyOptText)}</span>`;
+      rowCls = "";
+    } else if (pr) {
+      if (pr.valid && pr.optional && !val) {
+        statusHtml = `<span class="pc-mstat pc-mstat-opt">${esc(emptyOptText)}</span>`;
+        rowCls = "";
+      } else if (pr.valid) {
         const sizeTxt = pr.size_gib ? `${pr.size_gib} ${gU}` : (pr.size_gb ? `${pr.size_gb} ${gU}` : "");
         const detail = [pr.quant, sizeTxt].filter(Boolean).join(" · ");
         statusHtml = `<span class="pc-mstat pc-mstat-ok">✓ OK${detail ? ` · ${esc(detail)}` : ""}</span>`;
@@ -1384,35 +1556,248 @@
           ${statusHtml}
         </div>
         <div class="pc-model-input-row">
-          <input type="text" class="pc-input" id="pc-m-${role}" value="${esc(val)}" placeholder="C:\\path\\to\\${role}.gguf" spellcheck="false">
+          <input type="text" class="pc-input" id="pc-m-${role}" value="${esc(val)}" placeholder="${esc(placeholder)}" spellcheck="false">
+          ${optional && val ? `<button type="button" class="btn pc-btn-clear" data-clear-role="${role}" title="${esc(ru ? "Очистить (не использовать)" : "Clear (do not use)")}">✕</button>` : ""}
           <button type="button" class="btn pc-btn-browse" data-browse-role="${role}">${esc(ru ? "Обзор…" : "Browse…")}</button>
         </div>
       </div>`;
   }
 
   function allModelsValid() {
-    return ["qwen4", "ngram", "mmproj"].every((k) => draftProbes[k] && draftProbes[k].valid);
+    const spec = getModelSpec();
+    const mainPr = draftProbes.model;
+    if (!mainPr || !mainPr.valid || !draftModels.model) return false;
+    if (spec.has_ngram) {
+      if (!draftModels.ngram || !(draftProbes.ngram && draftProbes.ngram.valid)) return false;
+    }
+    if (draftModels.mmproj && !(draftProbes.mmproj && draftProbes.mmproj.valid)) return false;
+    return true;
+  }
+
+  function buildKvSelectorHtml() {
+    const ru = isRu();
+    const p = draftProfile || defaultDraftFromState();
+    const fams = (setupState && setupState.gpu_families) || [];
+    const famObj = fams.find((f) => f.id === p.gpu_family);
+    const canNvfp4 = famObj ? !!famObj.supports_nvfp4_kv : true;
+    const spec = getModelSpec();
+    const supportedKv = Array.isArray(spec.supported_kv) ? spec.supported_kv : ["nvfp4", "q8_0", "fp16"];
+    const curKv = (p.kv_override && supportedKv.includes(p.kv_override)) ? p.kv_override : "auto";
+    const kvPillsHtml = `
+        <button type="button" class="pc-pill${curKv === "auto" ? " active" : ""}" data-pc-field="kv_override" data-val="auto">${esc(ru ? "Авто" : "Auto")}</button>
+        ${canNvfp4 ? `<button type="button" class="pc-pill${curKv === "nvfp4" ? " active" : ""}" data-pc-field="kv_override" data-val="nvfp4">nvfp4 (SM80+)</button>` : ""}
+        <button type="button" class="pc-pill${curKv === "q8_0" ? " active" : ""}" data-pc-field="kv_override" data-val="q8_0">q8_0</button>
+        <button type="button" class="pc-pill${curKv === "fp16" ? " active" : ""}" data-pc-field="kv_override" data-val="fp16">fp16</button>
+      `;
+    const kvLabel = ru ? "Формат KV-кэша (q4_0 запрещён для Qwen4)" : "KV Cache Format (q4_0 disabled for Qwen4)";
+    const kvHint = canNvfp4
+      ? (ru ? "Для RTX 30/40/50 авто ставит nvfp4 (экономия 47% KV без просадки качества) или q8_0." : "For RTX 30/40/50, Auto picks nvfp4 (47% smaller KV cache) or q8_0 when plenty of VRAM is available.")
+      : (ru ? "Для Turing/Pascal (SM61/SM75) используется точный q8_0 (nvfp4 требует Ampere+)." : "Turing and Pascal GPUs (SM61/SM75) use q8_0 (nvfp4 requires Ampere RTX 30+).");
+
+    return `
+      <div class="pc-field pc-kv-box">
+        <div class="pc-field-label">${esc(kvLabel)}</div>
+        <div class="pc-pill-row">
+          ${kvPillsHtml}
+        </div>
+        <div class="pc-field-hint">${esc(kvHint)}</div>
+      </div>`;
+  }
+
+  function buildContextChoiceHtml() {
+    if (!showContextChoice()) return "";
+    const ru = isRu();
+    const spec = getModelSpec();
+    const mKey = getActiveModeKey();
+    const keepCtx = getClampedKeepContext(spec);
+    const keepStr = formatCtxSingle(keepCtx[mKey]);
+    const mPrev = lastPreview && (lastPreview[mKey] || lastPreview.coding);
+    const autoRec = (mPrev && mPrev.model_id === draftModelId) ? mPrev.recommended_max_context : null;
+    const autoStr = autoRec ? formatCtxSingle(autoRec) : (ru ? "расчёт…" : "calculating…");
+    return `
+      <div class="pc-field pc-kv-box" id="pc-ctx-choice-box">
+        <div class="pc-field-label">${esc(ru ? "Длина контекста по умолчанию для этой модели" : "Default Context Length for This Model")}</div>
+        <div class="pc-pill-row">
+          <button type="button" class="pc-pill${draftContextChoice === "keep" ? " active" : ""}" data-ctx-choice="keep" id="pc-ctx-keep-btn">${esc(ru ? "Оставить текущий" : "Keep current")} (${esc(keepStr)})</button>
+          <button type="button" class="pc-pill${draftContextChoice === "auto" ? " active" : ""}" data-ctx-choice="auto" id="pc-ctx-auto-btn">${esc(ru ? "Авто" : "Auto")} (${esc(autoStr)})</button>
+        </div>
+        <div class="pc-field-hint" id="pc-ctx-choice-hint">${esc(
+          draftContextChoice === "auto"
+            ? (ru ? "Авторасчёт по формуле из заголовка GGUF и доступной VRAM (сохраняется отдельно для каждой модели)." : "Auto-calculated from GGUF KV geometry and available VRAM (stored per model).")
+            : (ru ? "Сохраняет текущее значение контекста для этой модели (изменить позже можно в YourPC)." : "Keeps this context length for this model (you can change it anytime in YourPC).")
+        )}</div>
+      </div>`;
+  }
+
+  function syncContextChoiceDom() {
+    if (!showContextChoice()) return;
+    const ru = isRu();
+    const gU = unitGib();
+    const spec = getModelSpec();
+    const mKey = getActiveModeKey();
+    const keepBtn = $("pc-ctx-keep-btn");
+    const autoBtn = $("pc-ctx-auto-btn");
+    const hintEl = $("pc-ctx-choice-hint");
+    const keepCtx = getClampedKeepContext(spec);
+    const keepStr = formatCtxSingle(keepCtx[mKey]);
+    if (keepBtn) {
+      keepBtn.textContent = `${ru ? "Оставить текущий" : "Keep current"} (${keepStr})`;
+      keepBtn.classList.toggle("active", draftContextChoice === "keep");
+    }
+    const mPrev = lastPreview && (lastPreview[mKey] || lastPreview.coding);
+    const matched = mPrev && mPrev.model_id === draftModelId;
+    if (autoBtn && matched) {
+      const autoStr = formatCtxSingle(mPrev.recommended_max_context);
+      autoBtn.textContent = `${ru ? "Авто" : "Auto"} (${autoStr})`;
+      autoBtn.classList.toggle("active", draftContextChoice === "auto");
+    }
+    if (hintEl && matched) {
+      const kvMaxGib = mPrev.kv_max_gib;
+      const availMib = Number(mPrev.avail_for_kv_and_exp_mib) || 0;
+      const kvMib = kvMaxGib != null ? kvMaxGib * 1024 : 0;
+      const isHeavyKeep =
+        draftContextChoice === "keep"
+        && mPrev.max_context > mPrev.recommended_max_context
+        && availMib > 0
+        && kvMib > availMib * 0.50;
+      if (isHeavyKeep) {
+        const pct = Math.min(100, Math.round((100 * kvMib) / availMib));
+        hintEl.textContent = ru
+          ? `При полном заполнении ${fmtInt(mPrev.max_context)} ток. KV-кэш (${mPrev.kv}) займёт ~${kvMaxGib} ${gU} (~${pct}% пула экспертов) – оптимальнее выбрать Авто (${fmtInt(mPrev.recommended_max_context)} ток.).`
+          : `At full ${fmtInt(mPrev.max_context)} tok, KV cache (${mPrev.kv}) needs ~${kvMaxGib} ${gU} (~${pct}% of expert pool) – Auto (${fmtInt(mPrev.recommended_max_context)} tok) is recommended.`;
+        hintEl.style.color = "var(--warn)";
+      } else if (draftContextChoice === "auto") {
+        hintEl.textContent = ru
+          ? `Авторасчёт по формуле из GGUF (KV ${mPrev.kv}, ~${kvMaxGib} ${gU} при полном заполнении).`
+          : `Auto-calculated from GGUF KV geometry (${mPrev.kv}, ~${kvMaxGib} ${gU} at full context).`;
+        hintEl.style.color = "";
+      } else {
+        const clampedNote = initialActiveCtx[mKey] > keepCtx[mKey]
+          ? (ru ? ` Ограничено потолком модели (${fmtInt(keepCtx[mKey])} ток.).` : ` Clamped to model maximum (${fmtInt(keepCtx[mKey])} tok).`)
+          : "";
+        hintEl.textContent = (ru
+          ? "Сохраняет текущее значение контекста для этой модели (изменить позже можно во вкладке YourPC)."
+          : "Keeps this context length for this model (you can change it anytime in YourPC).") + clampedNote;
+        hintEl.style.color = "";
+      }
+    }
+  }
+
+  function buildVariantBarHtml() {
+    if (modalMode !== "models") return "";
+    const ru = isRu();
+    const spec = getModelSpec();
+    const vars = getVariantsForCoreModel(draftModelId);
+    const activeVid = (setupState && setupState.active_variant_id) || "";
+    const isNew = !draftVariantId || draftVariantId === "__new__" || !vars.some((v) => v.id === draftVariantId);
+
+    const optHtml = vars.map((v) => {
+      const tag = v.id === activeVid ? (ru ? " · активна" : " · active") : (!v.valid ? (ru ? " · файл не найден" : " · missing") : "");
+      return `<option value="${esc(v.id)}"${!isNew && v.id === draftVariantId ? " selected" : ""}>${esc(v.variant_name || v.quant || v.id)}${esc(tag)}</option>`;
+    }).join("") + `<option value="__new__"${isNew ? " selected" : ""}>${esc(ru ? "+ Новая сборка (другой квант / файнтьюн / расцензор)" : "+ New build (another quant / finetune / uncensored)")}</option>`;
+
+    return `
+      <div class="pc-field pc-kv-box" style="margin-bottom:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+          <div class="pc-field-label" style="margin:0;">${esc(ru ? `Сборка / Вариант для ${spec.label}` : `Build / Variant for ${spec.label}`)} (${vars.length})</div>
+          ${!isNew ? `<button type="button" class="btn btn-sm" id="pc-btn-new-variant" style="padding:2px 9px; font-size:11.5px;">+ ${esc(ru ? "Новая сборка" : "Add build")}</button>` : ""}
+        </div>
+        <div style="display:grid; grid-template-columns: 1.35fr 1fr; gap:8px;">
+          <select class="pc-select" id="pc-sel-variant" aria-label="${esc(ru ? "Сборка модели" : "Model build")}">${optHtml}</select>
+          <input type="text" class="pc-input" id="pc-variant-label" value="${esc(draftCustomLabel)}" maxlength="64" placeholder="${esc(ru ? "Название (необяз., авто из файла)" : "Label (optional, auto from file)")}" spellcheck="false">
+        </div>
+        <div class="pc-field-hint" style="margin-top:5px;">${esc(ru
+          ? `Все сборки ${spec.label} (кванты, файнтьюны, расцензоры) можно свободно переключать прямо посреди чата.`
+          : `All ${spec.label} builds (quants, finetunes, uncensored) can be switched freely mid-chat.`)}</div>
+      </div>`;
+  }
+
+  function buildScanCandidatesHtml() {
+    if (!Array.isArray(lastScanCandidates) || lastScanCandidates.length <= 1) return "";
+    const ru = isRu();
+    const spec = getModelSpec();
+    const curPathLow = String(draftModels.model || "").toLowerCase();
+    const chips = lastScanCandidates.map((cand, idx) => {
+      const fname = String(cand.path || "").split(/[\\/]/).pop() || `build-${idx + 1}`;
+      const isCur = String(cand.path || "").toLowerCase() === curPathLow;
+      return `<button type="button" class="pc-pill${isCur ? " active" : ""}" data-pick-cand="${idx}" title="${esc(cand.path)}">${esc(fname)}${cand.quant ? ` (${esc(cand.quant)})` : ""}</button>`;
+    }).join("");
+    return `
+      <div class="pc-field pc-kv-box" style="margin-bottom:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+          <div class="pc-field-label" style="margin:0;">${esc(ru ? `Найдено несколько сборок ${spec.short_label} (${lastScanCandidates.length})` : `Multiple ${spec.short_label} builds found (${lastScanCandidates.length})`)}</div>
+          ${modalMode === "models" ? `<button type="button" class="btn btn-primary btn-sm" id="pc-btn-add-all-cands" style="padding:2px 9px; font-size:11.5px;">+ ${esc(ru ? "Добавить все в список" : "Add all builds")}</button>` : ""}
+        </div>
+        <div class="pc-pill-row" style="flex-wrap:wrap;">${chips}</div>
+      </div>`;
   }
 
   function buildModelsFormHtml() {
     const ru = isRu();
-    const missingBanner =
-      modalMode === "wizard" && setupState && setupState.reason === "models_missing"
-        ? `<div class="pc-warn-item" style="margin-bottom:10px;">⚠ ${esc(ru
-            ? "Один или несколько файлов модели были перемещены или удалены. Рабочие пути уже заполнены – укажите заново только подсвеченный красным файл."
-            : "One or more model files were moved or deleted. Working paths are preserved — reselect only the file highlighted in red.")}</div>`
-        : "";
+    const spec = getModelSpec();
+    let missingBanner = "";
+    if (missingPromptCtx && missingPromptCtx.brokenActive) {
+      const ba = missingPromptCtx.brokenActive;
+      missingBanner = `<div class="pc-warn-item" style="margin-bottom:10px;">⚠ ${esc(ru
+        ? `Файлы активной сборки ${ba.label} не найдены на диске (удалены или перемещены). Укажи путь заново ниже – либо нажми «Отмена» / ✕, чтобы убрать её и переключиться на ${ba.fallback_label}.`
+        : `Files for active build ${ba.label} were moved or deleted. Reselect the path below — or press Cancel / ✕ to remove it and fall back to ${ba.fallback_label}.`)}</div>`;
+    } else if (missingPromptCtx && missingPromptCtx.fromChat) {
+      const mSpec = getModelSpec(missingPromptCtx.modelId);
+      missingBanner = `<div class="pc-warn-item" style="margin-bottom:10px;">⚠ ${esc(ru
+        ? `Для этого чата нужна базовая модель ${mSpec.label}, но её файлы не найдены на диске. Укажи путь ниже – либо нажми «Отмена» / ✕, если эта модель больше не нужна.`
+        : `This chat uses ${mSpec.label}, whose files are missing or not configured. Select the path below — or press Cancel / ✕ if you no longer use this model.`)}</div>`;
+    } else if (modalMode === "wizard" && setupState && setupState.reason === "models_missing") {
+      missingBanner = `<div class="pc-warn-item" style="margin-bottom:10px;">⚠ ${esc(ru
+        ? "На ПК не найдено ни одной рабочей модели – для работы PolyStudio нужна хотя бы одна модель. Укажи путь к GGUF-файлу ниже."
+        : "No valid model files were found on disk — PolyStudio requires at least one model to run. Select a GGUF model file below.")}</div>`;
+    }
+    const mainHint = ru ? "основной GGUF-файл (любой квант, файнтьюн или расцензор)" : "main GGUF file (any quant, finetune, or uncensored build)";
+    const mainPlaceholder = "C:\\path\\to\\Qwen4-35B-A3B.gguf";
+    const mmprojPlaceholder = "C:\\path\\to\\mmproj-Qwen4-35B-A3B.gguf";
+
+    let idx = 1;
+    const rows = [];
+    rows.push(renderModelRowHtml(
+      "model",
+      ru ? `${idx}. Модель ${spec.label}` : `${idx}. ${spec.label} Model`,
+      mainHint,
+      { optional: false, placeholder: mainPlaceholder }
+    ));
+    idx++;
+    rows.push(renderModelRowHtml(
+      "ngram",
+      ru ? `${idx}. N-gram таблица (PLE)` : `${idx}. N-gram Table (PLE)`,
+      ru ? "обязательно – второй шард / N-gram GGUF" : "required — second shard / N-gram GGUF",
+      {
+        optional: false,
+        placeholder: "C:\\path\\to\\Qwen4-35B-A3B-ngram.gguf",
+      }
+    ));
+    idx++;
+    rows.push(renderModelRowHtml(
+      "mmproj",
+      ru ? `${idx}. Vision проектор (mmproj)` : `${idx}. Vision Projector (mmproj)`,
+      ru ? `опционально – Vision-проектор mmproj для ${spec.label}` : `optional — ${spec.label} Vision mmproj GGUF`,
+      {
+        optional: true,
+        emptyText: ru ? "Опционально (без Vision)" : "Optional (no Vision)",
+        placeholder: mmprojPlaceholder,
+      }
+    ));
+
     return `
       ${missingBanner}
+      ${buildVariantBarHtml()}
       <div class="pc-quick-bar">
         <button type="button" class="btn btn-primary" id="pc-btn-scan-folder">📁 ${esc(ru ? "Выбрать папку с моделями (автопоиск)" : "Select models folder (auto-detect)")}</button>
         <span class="pc-field-hint">${esc(ru ? "Сканирует выбранную папку и подпапки на 1 уровень вглубь, проверяет GGUF-заголовки." : "Scans the selected folder and 1 level of subfolders, verifying GGUF headers.")}</span>
       </div>
+      ${buildScanCandidatesHtml()}
       <div class="pc-models-list">
-        ${renderModelRowHtml("qwen4", ru ? "1. Модель Qwen4-35B-A3B" : "1. Qwen4-35B-A3B Model", ru ? "основной GGUF-файл (shard 1, любой квант)" : "main GGUF file (shard 1, any quantization)")}
-        ${renderModelRowHtml("ngram", ru ? "2. N-gram таблица (PLE)" : "2. N-gram Table (PLE)", ru ? "второй шард / N-gram GGUF" : "second shard / N-gram GGUF")}
-        ${renderModelRowHtml("mmproj", ru ? "3. Vision проектор (mmproj)" : "3. Vision Projector (mmproj)", ru ? "Vision-проектор mmproj для Qwen4-35B-A3B" : "Qwen4-35B-A3B Vision mmproj GGUF")}
+        ${rows.join("")}
       </div>
+      ${buildKvSelectorHtml()}
+      ${buildContextChoiceHtml()}
       <div class="pc-preview-box" id="pc-preview-box"></div>`;
   }
 
@@ -1428,6 +1813,7 @@
     const ru = isRu();
     const isWizard = modalMode === "wizard";
     const canClose = !isWizard;
+    const spec = getModelSpec();
     let title = "";
     let subtitle = "";
     let bodyHtml = "";
@@ -1436,22 +1822,22 @@
     if (isWizard) {
       title = wizardStep === 1
         ? (ru ? "Настройка PolyStudio – Шаг 1 из 2: Твой ПК" : "PolyStudio Setup – Step 1 of 2: Your PC")
-        : (ru ? "Настройка PolyStudio – Шаг 2 из 2: Файлы модели Qwen4" : "PolyStudio Setup – Step 2 of 2: Qwen4 Model Files");
+        : (ru ? `Настройка PolyStudio – Шаг 2 из 2: Конфигурация модели` : `PolyStudio Setup – Step 2 of 2: Model Configuration`);
       subtitle = wizardStep === 1
-        ? (ru ? "Подберём оптимальный движок (CUDA 12/13), KV-кэш, контекст и потоки под твоё железо." : "Automatically picks the right engine (CUDA 12/13), KV cache, context length, and threads for your hardware.")
-        : (ru ? "Укажи пути к 3 GGUF-файлам Qwen4-35B-A3B (подойдёт любой совместимый квант)." : "Select the 3 Qwen4-35B-A3B GGUF files (any compatible quantization is supported).");
+        ? (ru ? "Подберём оптимальный движок (CUDA 12/13), контекст, память и потоки под твоё железо." : "Automatically picks the right engine (CUDA 12/13), context length, memory, and threads for your hardware.")
+        : (ru ? `Укажи GGUF-файлы и формат KV-кэша для ${spec.label} (подойдёт любой совместимый квант).` : `Select GGUF files and KV cache format for ${spec.label} (any compatible quantization is supported).`);
       const stepTabs = `
         <div class="pc-wiz-steps">
           <div class="pc-wiz-step${wizardStep === 1 ? " active" : " done"}"><span>1</span> ${esc(ru ? "Конфигурация ПК" : "PC Configuration")}</div>
           <div class="pc-wiz-sep"></div>
-          <div class="pc-wiz-step${wizardStep === 2 ? " active" : ""}"><span>2</span> ${esc(ru ? "Файлы модели (3 GGUF)" : "Model Files (3 GGUF)")}</div>
+          <div class="pc-wiz-step${wizardStep === 2 ? " active" : ""}"><span>2</span> ${esc(ru ? "Конфигурация модели" : "Model Configuration")}</div>
         </div>`;
       bodyHtml = stepTabs + (wizardStep === 1 ? buildPcFormHtml() : buildModelsFormHtml());
       if (wizardStep === 1) {
         footerHtml = `
           <div class="pc-foot-left"><span class="pc-field-hint">${esc(ru ? "Настройки можно в любой момент изменить во вкладке YourPC." : "You can change these settings anytime in the YourPC tab.")}</span></div>
           <div class="pc-foot-right">
-            <button type="button" class="btn btn-primary" id="pc-wiz-next">${esc(ru ? "Далее: файлы модели →" : "Next: Model Files →")}</button>
+            <button type="button" class="btn btn-primary" id="pc-wiz-next">${esc(ru ? "Далее: конфигурация модели →" : "Next: Model Configuration →")}</button>
           </div>`;
       } else {
         const canFinish = allModelsValid() && (!lastPreview || !lastPreview.coding || lastPreview.coding.engine_installed);
@@ -1460,14 +1846,15 @@
             <button type="button" class="btn" id="pc-wiz-back">${esc(ru ? "← Назад к ПК" : "← Back to PC")}</button>
           </div>
           <div class="pc-foot-right">
-            <button type="button" class="btn btn-primary" id="pc-wiz-finish" ${canFinish ? "" : "disabled"}>${esc(ru ? "Готово и запустить движок" : "Finish & Start Engine")}</button>
+            <button type="button" class="btn btn-primary" id="pc-wiz-finish" ${canFinish ? "" : "disabled"}>${esc(ru ? "Готово" : "Finish")}</button>
           </div>`;
       }
     } else if (modalMode === "pc") {
+      const engineLoadedNow = !!(hostApi && typeof hostApi.isEngineLoaded === "function" && hostApi.isEngineLoaded());
       title = t("ypc.btnPcConfig");
       subtitle = ru
-        ? "Параметры автоматически пересчитают конфиги Coding и Blender 3D под твой текущий квант Qwen4."
-        : "Settings automatically recalculate Coding & Blender 3D configs for your active Qwen4 quant.";
+        ? `Параметры автоматически пересчитают конфиги Coding и Blender 3D под твой текущий квант ${spec.short_label}.`
+        : `Settings automatically recalculate Coding & Blender 3D configs for your active ${spec.short_label} quant.`;
       bodyHtml = buildPcFormHtml();
       const canApply = !lastPreview || !lastPreview.coding || lastPreview.coding.engine_installed;
       footerHtml = `
@@ -1476,23 +1863,37 @@
         </div>
         <div class="pc-foot-right">
           <button type="button" class="btn" id="pc-btn-cancel">${esc(t("dlg.cancel"))}</button>
-          <button type="button" class="btn" id="pc-btn-save" ${canApply ? "" : "disabled"}>${esc(t("dlg.save"))}</button>
-          <button type="button" class="btn btn-primary" id="pc-btn-apply-restart" ${canApply ? "" : "disabled"}>${esc(ru ? "Применить и перезапустить движок" : "Apply & Restart Engine")}</button>
+          ${engineLoadedNow ? `<button type="button" class="btn" id="pc-btn-save" ${canApply ? "" : "disabled"}>${esc(t("dlg.save"))}</button>` : ""}
+          <button type="button" class="btn btn-primary" id="pc-btn-apply-restart" ${canApply ? "" : "disabled"}>${esc(engineLoadedNow ? (ru ? "Применить и перезапустить движок" : "Apply & Restart Engine") : t("dlg.save"))}</button>
         </div>`;
     } else if (modalMode === "models") {
-      title = ru ? "Пути к файлам модели Qwen4" : "Qwen4 Model File Paths";
+      const engineLoadedNow = !!(hostApi && typeof hostApi.isEngineLoaded === "function" && hostApi.isEngineLoaded());
+      title = ru ? "Конфигурация модели" : "Model Configuration";
       subtitle = ru
-        ? "Можно выбрать другой квант Qwen4-35B-A3B – движок автоматически пересчитает память под его размер."
-        : "You can switch to another Qwen4-35B-A3B quant – memory budgets recalculate automatically.";
+        ? `Добавляй любые кванты, файнтьюны и расцензоры ${spec.label} – их можно свободно переключать прямо посреди чата.`
+        : `Add any quants, finetunes, or uncensored ${spec.label} builds — switch between them freely mid-chat.`;
       bodyHtml = buildModelsFormHtml();
-      const canSave = allModelsValid();
+      const engineOk = !lastPreview || !lastPreview.coding || !!lastPreview.coding.engine_installed;
+      const canSave = allModelsValid() && engineOk;
+      const activeVid = (setupState && setupState.active_variant_id) || "";
+      const isEditingActive = Boolean(draftVariantId && draftVariantId !== "__new__" && draftVariantId === activeVid);
+      const showSaveOnly = Boolean(setupState && setupState.configured && !(missingPromptCtx && missingPromptCtx.brokenActive) && (engineLoadedNow || !isEditingActive));
+      const primaryLbl = engineLoadedNow
+        ? (isEditingActive
+            ? (ru ? "Сохранить и перезапустить движок" : "Save & Restart Engine")
+            : (ru ? "Сохранить и активировать" : "Save & Activate"))
+        : (isEditingActive
+            ? t("dlg.save")
+            : (ru ? "Сохранить и выбрать" : "Save & Select"));
       footerHtml = `
-        <div class="pc-foot-left">
+        <div class="pc-foot-left" style="display:flex; gap:8px; flex-wrap:wrap;">
           <button type="button" class="btn" id="pc-btn-switch-pc">← ${esc(t("ypc.btnPcConfig"))}</button>
+          ${canRemoveDraftModel() ? `<button type="button" class="btn btn-danger" id="pc-btn-remove-model">${esc(ru ? "Убрать сборку" : "Remove Build")}</button>` : ""}
         </div>
         <div class="pc-foot-right">
           <button type="button" class="btn" id="pc-btn-cancel">${esc(t("dlg.cancel"))}</button>
-          <button type="button" class="btn btn-primary" id="pc-btn-apply-restart" ${canSave ? "" : "disabled"}>${esc(ru ? "Сохранить и перезапустить движок" : "Save & Restart Engine")}</button>
+          ${showSaveOnly ? `<button type="button" class="btn" id="pc-btn-save" ${canSave ? "" : "disabled"}>${esc(t("dlg.save"))}</button>` : ""}
+          <button type="button" class="btn btn-primary" id="pc-btn-apply-restart" ${canSave ? "" : "disabled"}>${esc(primaryLbl)}</button>
         </div>`;
     }
 
@@ -1577,55 +1978,266 @@
     return s;
   }
 
+  function syncInputsIntoDraft() {
+    const spec = getModelSpec(draftModelId);
+    for (const role of getVisibleRoles(spec)) {
+      const inp = $(`pc-m-${role}`);
+      if (inp) {
+        const cleaned = cleanPathInput(inp.value);
+        draftModels[role] = cleaned;
+        if (role === "model") draftModels.qwen4 = cleaned;
+      }
+    }
+    const lblInp = $("pc-variant-label");
+    if (lblInp) draftCustomLabel = String(lblInp.value || "").trim().slice(0, 64);
+  }
+
+  function saveDraftToMap() {
+    const spec = getModelSpec(draftModelId);
+    const normM = normalizeClientModels(draftModels, spec);
+    const normP = normalizeClientProbes(draftProbes, normM, spec);
+    const settingsObj = draftProfile
+      ? {
+          kv_override: draftProfile.kv_override || "auto",
+          max_context_override: {
+            coding: (draftProfile.max_context_override && draftProfile.max_context_override.coding) ?? null,
+            blender3d: (draftProfile.max_context_override && draftProfile.max_context_override.blender3d) ?? null,
+          },
+          vram_free_override: {
+            coding: (draftProfile.vram_free_override && draftProfile.vram_free_override.coding) ?? null,
+            blender3d: (draftProfile.vram_free_override && draftProfile.vram_free_override.blender3d) ?? null,
+          },
+        }
+      : { kv_override: "auto", max_context_override: { coding: null, blender3d: null }, vram_free_override: { coding: null, blender3d: null } };
+
+    draftModelsById[draftModelId] = normM;
+    draftProbesById[draftModelId] = normP;
+    draftModelSettingsById[draftModelId] = settingsObj;
+    const vKey = getDraftVariantCacheKey(draftModelId, draftVariantId);
+    draftVariantsCache[vKey] = {
+      models: normM,
+      probes: normP,
+      settings: settingsObj,
+      custom_label: draftCustomLabel,
+    };
+  }
+
+  function loadVariantIntoDraft(modelId, targetVariantId, { startNew = false } = {}) {
+    const spec = getModelSpec(modelId);
+    draftModelId = spec.id;
+    const vars = getVariantsForCoreModel(draftModelId);
+    const activeVid = (setupState && setupState.active_variant_id) || "";
+
+    let chosenVid = targetVariantId;
+    if (startNew || chosenVid === "__new__") {
+      chosenVid = "__new__";
+    } else if (!chosenVid || !vars.some((v) => v.id === chosenVid)) {
+      const actMatch = vars.find((v) => v.id === activeVid);
+      chosenVid = actMatch ? actMatch.id : (vars.length ? vars[0].id : "__new__");
+    }
+    draftVariantId = chosenVid;
+
+    const vKey = getDraftVariantCacheKey(draftModelId, draftVariantId);
+    const cached = draftVariantsCache[vKey];
+    if (cached) {
+      draftModels = normalizeClientModels(cached.models, spec);
+      draftProbes = normalizeClientProbes(cached.probes, draftModels, spec);
+      draftCustomLabel = cached.custom_label || "";
+      const ms = cached.settings || { kv_override: "auto", max_context_override: { coding: null, blender3d: null }, vram_free_override: { coding: null, blender3d: null } };
+      if (draftProfile) {
+        const sup = Array.isArray(spec.supported_kv) ? spec.supported_kv : [];
+        draftProfile.kv_override = (ms.kv_override && sup.includes(ms.kv_override)) ? ms.kv_override : "auto";
+        draftProfile.vram_free_override = {
+          coding: (ms.vram_free_override && ms.vram_free_override.coding) ?? null,
+          blender3d: (ms.vram_free_override && ms.vram_free_override.blender3d) ?? null,
+        };
+      }
+    } else if (draftVariantId === "__new__") {
+      // Auto-inherit shared auxiliary files (ngram / mmproj) from any existing build of Qwen4!
+      const refVar = vars.find((v) => v.id === activeVid) || vars[0] || null;
+      const baseAux = refVar && refVar.models ? refVar.models : {};
+      const refProbes = refVar && refVar.probes ? refVar.probes : {};
+      draftModels = normalizeClientModels({
+        model: "",
+        ngram: baseAux.ngram || "",
+        mmproj: baseAux.mmproj || "",
+      }, spec);
+      draftProbes = normalizeClientProbes({
+        model: null,
+        ngram: baseAux.ngram ? (refProbes.ngram || null) : null,
+        mmproj: baseAux.mmproj ? (refProbes.mmproj || null) : makeEmptyOptionalProbe(),
+      }, draftModels, spec);
+      draftCustomLabel = "";
+      const refMs = (refVar && refVar.settings) || { kv_override: "auto", max_context_override: { coding: null, blender3d: null }, vram_free_override: { coding: null, blender3d: null } };
+      if (draftProfile) {
+        const sup = Array.isArray(spec.supported_kv) ? spec.supported_kv : [];
+        draftProfile.kv_override = (refMs.kv_override && sup.includes(refMs.kv_override)) ? refMs.kv_override : "auto";
+        draftProfile.vram_free_override = {
+          coding: (refMs.vram_free_override && refMs.vram_free_override.coding) ?? null,
+          blender3d: (refMs.vram_free_override && refMs.vram_free_override.blender3d) ?? null,
+        };
+      }
+    } else {
+      const vObj = vars.find((v) => v.id === draftVariantId);
+      draftModels = normalizeClientModels(vObj ? vObj.models : {}, spec);
+      draftProbes = normalizeClientProbes(vObj ? vObj.probes : {}, draftModels, spec);
+      draftCustomLabel = (vObj && vObj.custom_label) || "";
+      const ms = (vObj && vObj.settings) || { kv_override: "auto", max_context_override: { coding: null, blender3d: null }, vram_free_override: { coding: null, blender3d: null } };
+      if (draftProfile) {
+        const sup = Array.isArray(spec.supported_kv) ? spec.supported_kv : [];
+        draftProfile.kv_override = (ms.kv_override && sup.includes(ms.kv_override)) ? ms.kv_override : "auto";
+        draftProfile.vram_free_override = {
+          coding: (ms.vram_free_override && ms.vram_free_override.coding) ?? null,
+          blender3d: (ms.vram_free_override && ms.vram_free_override.blender3d) ?? null,
+        };
+      }
+    }
+    draftContextChoice = getDefaultContextChoiceForModel();
+    applyContextChoiceToDraftProfile();
+  }
+
+  function switchDraftVariant(newVariantId) {
+    syncInputsIntoDraft();
+    saveDraftToMap();
+    loadVariantIntoDraft(draftModelId, newVariantId, { startNew: newVariantId === "__new__" });
+    renderModal();
+    refreshPreview();
+  }
+
   async function validateSingleModel(role, pathStr) {
-    draftModels[role] = cleanPathInput(pathStr);
+    const cleaned = cleanPathInput(pathStr);
+    draftModels[role] = cleaned;
+    if (role === "model") draftModels.qwen4 = cleaned;
     const { ok, data } = await apiJson("/local-validate-model", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ role, path: draftModels[role] }),
+      body: JSON.stringify({ role, path: cleaned, model_id: draftModelId }),
     });
     if (ok && data && data.probe) {
       draftProbes[role] = data.probe;
+      if (role === "model") draftProbes.qwen4 = data.probe;
     }
+    saveDraftToMap();
     renderModal();
     await refreshPreview();
   }
 
   async function flushPendingModelInputs() {
     let changed = false;
-    for (const role of ["qwen4", "ngram", "mmproj"]) {
+    const roles = getVisibleRoles();
+    for (const role of roles) {
       const inp = $(`pc-m-${role}`);
       const cleaned = inp ? cleanPathInput(inp.value) : "";
       if (inp && cleaned !== (draftModels[role] || "")) {
         draftModels[role] = cleaned;
+        if (role === "model") draftModels.qwen4 = cleaned;
         const { ok, data } = await apiJson("/local-validate-model", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ role, path: draftModels[role] }),
+          body: JSON.stringify({ role, path: cleaned, model_id: draftModelId }),
         });
         if (ok && data && data.probe) {
           draftProbes[role] = data.probe;
+          if (role === "model") draftProbes.qwen4 = data.probe;
         }
         changed = true;
       }
     }
     if (changed) {
+      saveDraftToMap();
       renderModal();
       await refreshPreview();
     }
     return allModelsValid();
   }
 
-  async function applySetup(restartEngine) {
+  async function removeConfiguredModel(modelId, { variantId = "", restartIfSwitched = true, silent = false } = {}) {
     const ru = isRu();
-    if (modalMode === "models" || (modalMode === "wizard" && wizardStep === 2)) {
-      const okModels = await flushPendingModelInputs();
-      if (!okModels) {
-        toast(ru ? "Проверь пути к 3 файлам модели – есть неверный или отсутствующий файл" : "Check the 3 model file paths — one or more files are missing or invalid", "err");
+    const spec = getModelSpec(modelId);
+    try {
+      const { ok, data } = await apiJson("/local-remove-model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: modelId || "", variant_id: variantId || "", restart_if_switched: !!restartIfSwitched }),
+      });
+      if (!ok || !data.ok) {
+        if (!silent) {
+          toast((!ru && data.error_en) || data.error || (ru ? "Не удалось убрать сборку" : "Failed to remove build"), "err");
+        }
+        return false;
+      }
+      setupState = { ...setupState, ...data.state };
+      missingPromptCtx = null;
+      syncVramDraftsFromState();
+      modalMode = null;
+      renderModal();
+      updateYourPcBanner();
+      renderVramControlsBar();
+      renderContextControlsBar();
+      if (!silent) {
+        const nextVar = getConfiguredVariantInfo(setupState.active_variant_id, setupState.active_model_id);
+        const nextLbl = (nextVar && nextVar.display_label) || getModelSpec(setupState.active_model_id).label;
+        toast(
+          data.switched
+            ? (ru ? `Сборка убрана – активна ${nextLbl}` : `Build removed — switched to ${nextLbl}`)
+            : (ru ? `Сборка ${spec.short_label} убрана из списка` : `${spec.short_label} build removed`),
+          "ok"
+        );
+      }
+      if (hostApi && typeof hostApi.onSetupApplied === "function") {
+        hostApi.onSetupApplied(setupState, !!data.restarted);
+      }
+      return true;
+    } catch (err) {
+      if (!silent) toast(`${ru ? "Ошибка" : "Error"}: ${err.message}`, "err");
+      return false;
+    }
+  }
+
+  async function handleModalDismiss() {
+    const ctx = missingPromptCtx;
+    missingPromptCtx = null;
+    if (ctx && ctx.brokenActive && (ctx.brokenActive.variant_id || ctx.brokenActive.id)) {
+      const ok = await removeConfiguredModel(ctx.brokenActive.id, {
+        variantId: ctx.brokenActive.variant_id || "",
+        restartIfSwitched: true,
+        silent: false,
+      });
+      if (ok) return;
+    } else if (ctx && ctx.fromChat && (ctx.variantId || ctx.modelId)) {
+      const brokenVars = (setupState && Array.isArray(setupState.broken_variants)) ? setupState.broken_variants : [];
+      const hit = ctx.variantId
+        ? brokenVars.find((b) => b && b.id === ctx.variantId)
+        : brokenVars.find((b) => b && b.model_id === ctx.modelId);
+      const otherValid = ((setupState && setupState.configured_variants) || []).some((v) => v && (!hit || v.id !== hit.id));
+      if (hit && otherValid) {
+        await removeConfiguredModel(hit.model_id, { variantId: hit.id, restartIfSwitched: false, silent: true });
         return;
       }
     }
-    if (restartEngine && hostApi && typeof hostApi.isBusy === "function" && hostApi.isBusy()) {
+    modalMode = null;
+    renderModal();
+  }
+
+  async function applySetup(restartEngine, { activateModel = null } = {}) {
+    const ru = isRu();
+    const isModelsMode = modalMode === "models" || (modalMode === "wizard" && wizardStep === 2);
+    const isPcMode = modalMode === "pc";
+    if (isModelsMode) {
+      syncInputsIntoDraft();
+      const okModels = await flushPendingModelInputs();
+      if (!okModels) {
+        toast(ru ? "Проверь пути к файлам модели – основной файл и N-gram таблица обязательны" : "Check model file paths — main model and N-gram table are required", "err");
+        return;
+      }
+    }
+    saveDraftToMap();
+    const curActiveVid = (setupState && setupState.active_variant_id) || "";
+    const isEditingActive = Boolean(draftVariantId && draftVariantId !== "__new__" && draftVariantId === curActiveVid);
+    const wantActivate = activateModel != null
+      ? !!activateModel
+      : (restartEngine || modalMode === "wizard" || isEditingActive || !(setupState && setupState.configured));
+    if (restartEngine && wantActivate && hostApi && typeof hostApi.isBusy === "function" && hostApi.isBusy()) {
       const msg = ru
         ? "Сейчас идёт генерация ответа. Остановить и перезапустить движок с новыми настройками?"
         : "A response is currently streaming. Stop and restart the engine with the new settings?";
@@ -1633,7 +2245,7 @@
         return;
       }
     }
-    const btns = document.querySelectorAll("#pc-wiz-finish, #pc-btn-save, #pc-btn-apply-restart");
+    const btns = document.querySelectorAll("#pc-wiz-finish, #pc-btn-save, #pc-btn-apply-restart, #pc-btn-remove-model");
     btns.forEach((b) => { b.disabled = true; });
     try {
       const targetMode = modalMode === "wizard" ? "auto" : activeEngineMode;
@@ -1642,34 +2254,56 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           profile: draftProfile,
+          model_id: draftModelId,
+          variant_id: draftVariantId === "__new__" ? "" : draftVariantId,
+          custom_label: draftCustomLabel,
+          create_new_variant: draftVariantId === "__new__",
           models: draftModels,
+          models_by_id: draftModelsById,
+          model_settings_by_id: draftModelSettingsById,
           mode: targetMode,
-          restart_engine: !!restartEngine,
+          restart_engine: !!(restartEngine && wantActivate),
+          activate_model: wantActivate,
+          regenerate_all: isPcMode,
         }),
       });
       if (!ok || !data.ok) {
         toast((!ru && data.error_en) || data.error || (ru ? "Не удалось применить настройки" : "Failed to apply settings"), "err");
         if (data.models_probe) {
-          draftProbes = data.models_probe;
+          draftProbes = normalizeClientProbes(data.models_probe, draftModels, getModelSpec());
         }
         renderModal();
         return;
       }
+      const savedSpec = getModelSpec(draftModelId);
       setupState = { ...setupState, ...data.state };
+      missingPromptCtx = null;
+      lastScanCandidates = [];
       syncVramDraftsFromState();
       modalMode = null;
       renderModal();
       updateYourPcBanner();
       renderVramControlsBar();
       renderContextControlsBar();
-      toast(
-        restartEngine
-          ? (ru ? "Конфигурация применена – движок запускается…" : "Configuration applied – engine starting…")
-          : (ru ? "Конфигурация сохранена (вступит в силу после перезапуска движка)" : "Configuration saved (applies on next engine restart)"),
-        "ok"
-      );
+      const didRestart = !!data.restarted;
+      if (didRestart) {
+        toast(
+          ru ? `Сборка ${savedSpec.short_label} применена – движок перезапускается…` : `${savedSpec.short_label} build applied — engine restarting…`,
+          "ok"
+        );
+      } else if (data.activated === false) {
+        toast(
+          ru ? `Сборка ${savedSpec.label} добавлена – можно выбрать в списке моделей сверху` : `${savedSpec.label} build saved — ready in the top model selector`,
+          "ok"
+        );
+      } else {
+        toast(
+          ru ? "Конфигурация сохранена – модель загрузится при первом сообщении или по кнопке «Загрузить модель»" : "Configuration saved — model will load on your first message or via «Load model»",
+          "ok"
+        );
+      }
       if (hostApi && typeof hostApi.onSetupApplied === "function") {
-        hostApi.onSetupApplied(setupState, !!restartEngine);
+        hostApi.onSetupApplied(setupState, didRestart, { activated: data.activated !== false });
       }
     } catch (err) {
       toast(`${ru ? "Ошибка сохранения" : "Save error"}: ${err.message}`, "err");
@@ -1681,7 +2315,7 @@
     const root = ensureModalRoot();
     if (modalMode !== "wizard") {
       root.onclick = (e) => {
-        if (e.target === root) { modalMode = null; renderModal(); }
+        if (e.target === root) handleModalDismiss();
       };
     } else {
       root.onclick = null;
@@ -1689,8 +2323,8 @@
 
     const btnX = $("pc-btn-x");
     const btnCancel = $("pc-btn-cancel");
-    if (btnX) btnX.onclick = () => { modalMode = null; renderModal(); };
-    if (btnCancel) btnCancel.onclick = () => { modalMode = null; renderModal(); };
+    if (btnX) btnX.onclick = () => handleModalDismiss();
+    if (btnCancel) btnCancel.onclick = () => handleModalDismiss();
 
     root.querySelectorAll("[data-wiz-lang]").forEach((btn) => {
       btn.onclick = () => {
@@ -1733,6 +2367,10 @@
 
     root.querySelectorAll("[data-pc-field]").forEach((btn) => {
       btn.onclick = () => {
+        if (modalMode === "models" || (modalMode === "wizard" && wizardStep === 2)) {
+          syncInputsIntoDraft();
+          saveDraftToMap();
+        }
         const field = btn.getAttribute("data-pc-field");
         let val = btn.getAttribute("data-val");
         if (["ram_gb", "vram_gb", "ram_channels", "vram_cap_pct"].includes(field)) {
@@ -1751,42 +2389,172 @@
       };
     });
 
+    root.querySelectorAll("[data-ctx-choice]").forEach((btn) => {
+      btn.onclick = () => {
+        syncInputsIntoDraft();
+        draftContextChoice = btn.getAttribute("data-ctx-choice") === "auto" ? "auto" : "keep";
+        applyContextChoiceToDraftProfile();
+        saveDraftToMap();
+        renderModal();
+        schedulePreview();
+      };
+    });
+
+    const selVar = $("pc-sel-variant");
+    if (selVar) {
+      selVar.onchange = () => {
+        switchDraftVariant(selVar.value);
+      };
+    }
+    const btnNewVar = $("pc-btn-new-variant");
+    if (btnNewVar) {
+      btnNewVar.onclick = () => {
+        switchDraftVariant("__new__");
+      };
+    }
+    const varLblInp = $("pc-variant-label");
+    if (varLblInp) {
+      varLblInp.oninput = () => {
+        draftCustomLabel = String(varLblInp.value || "").trim().slice(0, 64);
+      };
+    }
+
+    root.querySelectorAll("[data-pick-cand]").forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.getAttribute("data-pick-cand"));
+        const cand = lastScanCandidates[idx];
+        if (!cand || !cand.path) return;
+        draftModels.model = cand.path;
+        draftModels.qwen4 = cand.path;
+        draftProbes.model = cand;
+        draftProbes.qwen4 = cand;
+        saveDraftToMap();
+        renderModal();
+        refreshPreview();
+      };
+    });
+
+    const btnAddAllCands = $("pc-btn-add-all-cands");
+    if (btnAddAllCands) {
+      btnAddAllCands.onclick = async () => {
+        const ru = isRu();
+        if (!lastScanCandidates.length) return;
+        if (!draftModels.ngram || !(draftProbes.ngram && draftProbes.ngram.valid)) {
+          toast(ru ? "Сначала укажи валидный файл N-gram таблицы (PLE)" : "Select a valid N-gram table (PLE) file first", "err");
+          return;
+        }
+        btnAddAllCands.disabled = true;
+        let added = 0;
+        try {
+          for (const cand of lastScanCandidates) {
+            if (!cand || !cand.path) continue;
+            const mPayload = {
+              model: cand.path,
+              qwen4: cand.path,
+              ngram: draftModels.ngram || "",
+              mmproj: draftModels.mmproj || "",
+            };
+            const { ok, data } = await apiJson("/local-apply-setup", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                profile: draftProfile,
+                model_id: draftModelId,
+                models: mPayload,
+                create_new_variant: true,
+                activate_model: false,
+                restart_engine: false,
+              }),
+            });
+            if (ok && data && data.ok && data.state) {
+              setupState = { ...setupState, ...data.state };
+              added++;
+            }
+          }
+          if (added > 0) {
+            syncVramDraftsFromState();
+            updateYourPcBanner();
+            toast(
+              ru ? `Добавлено сборок: ${added} – их можно переключать прямо в чате` : `Saved ${added} builds — ready to switch right in chat`,
+              "ok"
+            );
+            if (hostApi && typeof hostApi.onSetupApplied === "function") {
+              hostApi.onSetupApplied(setupState, false);
+            }
+            const curMid = draftModelId;
+            syncDraftsFromState();
+            loadVariantIntoDraft(curMid, null);
+            renderModal();
+            refreshPreview();
+          }
+        } finally {
+          btnAddAllCands.disabled = false;
+        }
+      };
+    }
+
     // Models step events
     const btnScan = $("pc-btn-scan-folder");
     if (btnScan) {
       btnScan.onclick = async () => {
         const ru = isRu();
+        const spec = getModelSpec();
+        const roles = getVisibleRoles(spec);
         btnScan.disabled = true;
         btnScan.textContent = ru ? "Выбираю папку…" : "Choosing folder…";
         try {
-          const initDir = draftModels.qwen4 ? draftModels.qwen4.replace(/[\\/][^\\/]+$/, "") : "";
+          const initDir = draftModels.model ? draftModels.model.replace(/[\\/][^\\/]+$/, "") : "";
           const { ok, data } = await apiJson("/local-pick-folder", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ title: ru ? "Выберите папку с GGUF-файлами Qwen4" : "Select folder with Qwen4 GGUF files", initial_dir: initDir }),
+            body: JSON.stringify({
+              title: ru ? `Выберите папку с GGUF-файлами ${spec.label}` : `Select folder with ${spec.label} GGUF files`,
+              initial_dir: initDir,
+              model_id: draftModelId,
+            }),
           });
           if (ok && data && data.scan && data.scan.ok) {
             const pk = data.scan.picked || {};
+            const cands = (data.scan.candidates && Array.isArray(data.scan.candidates.model)) ? data.scan.candidates.model : [];
+            lastScanCandidates = cands;
             let cnt = 0;
-            for (const role of ["qwen4", "ngram", "mmproj"]) {
+            for (const role of roles) {
               if (pk[role]) {
+                // If user is adding a new variant and multiple builds are in this folder, prefer one not already saved
+                if (role === "model" && draftVariantId === "__new__" && cands.length > 1) {
+                  const savedPaths = new Set(getVariantsForCoreModel(draftModelId).map((v) => String((v.models && v.models.model) || "").toLowerCase()));
+                  const freshCand = cands.find((c) => !savedPaths.has(String(c.path || "").toLowerCase()));
+                  const pickM = freshCand || pk.model;
+                  draftModels.model = pickM.path;
+                  draftModels.qwen4 = pickM.path;
+                  draftProbes.model = pickM;
+                  draftProbes.qwen4 = pickM;
+                  cnt++;
+                  continue;
+                }
                 draftModels[role] = pk[role].path;
+                if (role === "model") draftModels.qwen4 = pk[role].path;
                 draftProbes[role] = pk[role];
+                if (role === "model") draftProbes.qwen4 = pk[role];
                 cnt++;
               }
             }
+            saveDraftToMap();
             if (cnt > 0) {
+              const extraTxt = cands.length > 1
+                ? (ru ? ` · сборок в папке: ${cands.length}` : ` · ${cands.length} builds found`)
+                : "";
               toast(
                 ru
-                  ? `Найдено файлов Qwen4: ${cnt} из 3 (проверено GGUF: ${data.scan.scanned})`
-                  : `Found ${cnt} of 3 Qwen4 files (scanned ${data.scan.scanned} GGUF files)`,
-                cnt === 3 ? "ok" : ""
+                  ? `Найдено файлов ${spec.short_label}: ${cnt} из ${roles.length}${extraTxt}`
+                  : `Found ${cnt} of ${roles.length} ${spec.short_label} files${extraTxt}`,
+                pk.model ? "ok" : ""
               );
             } else {
               toast(
                 ru
-                  ? "В папке (и подпапках глубины 1) не найдено файлов Qwen4"
-                  : "No Qwen4 GGUF files found in this folder (or 1-level subfolders)",
+                  ? `В папке (и подпапках глубины 1) не найдено файлов ${spec.label}`
+                  : `No ${spec.label} GGUF files found in this folder (or 1-level subfolders)`,
                 "err"
               );
             }
@@ -1802,33 +2570,49 @@
       };
     }
 
+    root.querySelectorAll("[data-clear-role]").forEach((btn) => {
+      btn.onclick = async () => {
+        const role = btn.getAttribute("data-clear-role");
+        await validateSingleModel(role, "");
+      };
+    });
+
     root.querySelectorAll("[data-browse-role]").forEach((btn) => {
       btn.onclick = async () => {
         const ru = isRu();
+        const spec = getModelSpec();
         const role = btn.getAttribute("data-browse-role");
         const titles = ru
           ? {
-              qwen4: "Выберите основной GGUF-файл Qwen4-35B-A3B",
+              model: `Выберите основной GGUF-файл ${spec.label}`,
               ngram: "Выберите N-gram GGUF-файл (shard 2 / ngram)",
-              mmproj: "Выберите Vision-проектор mmproj для Qwen4-35B-A3B",
+              mmproj: `Выберите Vision-проектор mmproj для ${spec.label}`,
             }
           : {
-              qwen4: "Select main Qwen4-35B-A3B GGUF file",
+              model: `Select main ${spec.label} GGUF file`,
               ngram: "Select N-gram GGUF file (shard 2 / ngram)",
-              mmproj: "Select Qwen4-35B-A3B Vision mmproj GGUF file",
+              mmproj: `Select ${spec.label} Vision mmproj GGUF file`,
             };
-        const cur = draftModels[role] || draftModels.qwen4 || "";
+        const cur = draftModels[role] || draftModels.model || "";
         const initDir = cur ? cur.replace(/[\\/][^\\/]+$/, "") : "";
         btn.disabled = true;
         try {
           const { ok, data } = await apiJson("/local-pick-file", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ role, title: titles[role] || (ru ? "Выберите GGUF" : "Select GGUF"), initial_dir: initDir }),
+            body: JSON.stringify({
+              role,
+              model_id: draftModelId,
+              title: titles[role] || (ru ? "Выберите GGUF" : "Select GGUF"),
+              initial_dir: initDir,
+            }),
           });
           if (ok && data && data.path) {
             draftModels[role] = data.path;
+            if (role === "model") draftModels.qwen4 = data.path;
             draftProbes[role] = data.probe;
+            if (role === "model") draftProbes.qwen4 = data.probe;
+            saveDraftToMap();
             renderModal();
             await refreshPreview();
           }
@@ -1839,7 +2623,7 @@
     });
 
     let modelInputTimer = null;
-    for (const role of ["qwen4", "ngram", "mmproj"]) {
+    for (const role of getVisibleRoles()) {
       const inp = $(`pc-m-${role}`);
       if (inp) {
         inp.oninput = () => {
@@ -1891,39 +2675,118 @@
     const wizBack = $("pc-wiz-back");
     if (wizBack) {
       wizBack.onclick = () => {
+        syncInputsIntoDraft();
+        saveDraftToMap();
         wizardStep = 1;
         renderModal();
         refreshPreview();
       };
     }
     const wizFinish = $("pc-wiz-finish");
-    if (wizFinish) wizFinish.onclick = () => applySetup(true);
+    if (wizFinish) wizFinish.onclick = () => applySetup(false, { activateModel: true });
 
     const btnSave = $("pc-btn-save");
-    if (btnSave) btnSave.onclick = () => applySetup(false);
+    if (btnSave) {
+      btnSave.onclick = () => {
+        const curActiveVid = (setupState && setupState.active_variant_id) || "";
+        const isEditingActive = Boolean(draftVariantId && draftVariantId !== "__new__" && draftVariantId === curActiveVid);
+        applySetup(false, { activateModel: modalMode === "pc" || isEditingActive });
+      };
+    }
 
     const btnApplyRestart = $("pc-btn-apply-restart");
-    if (btnApplyRestart) btnApplyRestart.onclick = () => applySetup(true);
+    if (btnApplyRestart) btnApplyRestart.onclick = () => applySetup(true, { activateModel: true });
+
+    const btnRemoveModel = $("pc-btn-remove-model");
+    if (btnRemoveModel) {
+      btnRemoveModel.onclick = async () => {
+        const ru = isRu();
+        const curVar = getAllSavedVariants().find((v) => v && v.id === draftVariantId);
+        const lbl = (curVar && curVar.display_label) || getModelSpec(draftModelId).label;
+        const q = ru
+          ? `Убрать сборку «${lbl}» из списка? Файлы на диске не удаляются.`
+          : `Remove build "${lbl}" from saved list? Files on disk are not deleted.`;
+        if (!window.confirm(q)) return;
+        btnRemoveModel.disabled = true;
+        await removeConfiguredModel(draftModelId, { variantId: draftVariantId, restartIfSwitched: true, silent: false });
+      };
+    }
 
     const btnSwModels = $("pc-btn-switch-models");
     if (btnSwModels) btnSwModels.onclick = () => { modalMode = "models"; renderModal(); refreshPreview(); };
 
     const btnSwPc = $("pc-btn-switch-pc");
-    if (btnSwPc) btnSwPc.onclick = () => { modalMode = "pc"; renderModal(); refreshPreview(); };
+    if (btnSwPc) btnSwPc.onclick = () => { syncInputsIntoDraft(); saveDraftToMap(); modalMode = "pc"; renderModal(); refreshPreview(); };
   }
 
   function syncDraftsFromState() {
     draftProfile = defaultDraftFromState();
-    const m = (setupState && setupState.models) || {};
-    draftModels = { qwen4: m.qwen4 || "", ngram: m.ngram || "", mmproj: m.mmproj || "" };
-    const mp = (setupState && setupState.models_probe) || {};
-    draftProbes = { qwen4: mp.qwen4 || null, ngram: mp.ngram || null, mmproj: mp.mmproj || null };
+    draftModelId = (setupState && setupState.active_model_id) || "qwen4-35b-a3b";
+    draftVariantId = (setupState && setupState.active_variant_id) || "";
+    draftCustomLabel = "";
+    draftModelsById = {};
+    draftProbesById = {};
+    draftModelSettingsById = {};
+    draftVariantsCache = {};
+    lastScanCandidates = [];
+
+    const cat = getModelCatalog();
+    const rawById = (setupState && setupState.models_by_id) || {};
+    const rawPrById = (setupState && setupState.models_probe_by_id) || {};
+    const rawMsById = (setupState && setupState.model_settings_by_id) || {};
+    for (const spec of cat) {
+      const mid = spec.id;
+      const srcM = rawById[mid] || (mid === draftModelId ? (setupState && setupState.models) : null);
+      const srcP = rawPrById[mid] || (mid === draftModelId ? (setupState && setupState.models_probe) : null);
+      const srcMs = rawMsById[mid] || (mid === draftModelId ? draftProfile : null) || {};
+      draftModelsById[mid] = normalizeClientModels(srcM, spec);
+      draftProbesById[mid] = normalizeClientProbes(srcP, draftModelsById[mid], spec);
+      draftModelSettingsById[mid] = {
+        kv_override: srcMs.kv_override || "auto",
+        max_context_override: {
+          coding: (srcMs.max_context_override && srcMs.max_context_override.coding) ?? null,
+          blender3d: (srcMs.max_context_override && srcMs.max_context_override.blender3d) ?? null,
+        },
+        vram_free_override: {
+          coding: (srcMs.vram_free_override && srcMs.vram_free_override.coding) ?? null,
+          blender3d: (srcMs.vram_free_override && srcMs.vram_free_override.blender3d) ?? null,
+        },
+      };
+    }
+
+    for (const v of getAllSavedVariants()) {
+      if (!v || !v.id) continue;
+      const sp = getModelSpec(v.model_id);
+      const nm = normalizeClientModels(v.models, sp);
+      draftVariantsCache[v.id] = {
+        models: nm,
+        probes: normalizeClientProbes(v.probes, nm, sp),
+        settings: v.settings || { kv_override: "auto", max_context_override: { coding: null, blender3d: null }, vram_free_override: { coding: null, blender3d: null } },
+        custom_label: v.custom_label || "",
+      };
+    }
+
+    const pCod = setupState && setupState.plan_coding;
+    const pBld = setupState && setupState.plan_blender;
+    initialActiveCtx = {
+      coding: (pCod && pCod.max_context) || 131072,
+      blender3d: (pBld && pBld.max_context) || (pCod && pCod.max_context) || 131072,
+    };
+    const profCtxOv = (draftProfile && draftProfile.max_context_override) || {};
+    initialActiveCtxOverride = {
+      coding: profCtxOv.coding ?? null,
+      blender3d: profCtxOv.blender3d ?? null,
+    };
+    loadVariantIntoDraft(draftModelId, draftVariantId || null);
   }
 
   function openWizard(step = 1) {
     syncDraftsFromState();
+    missingPromptCtx = null;
     modalMode = "wizard";
     wizardStep = step;
+    draftContextChoice = "auto";
+    applyContextChoiceToDraftProfile();
     renderModal();
     if (step === 1 && (!setupState || (!setupState.profile && !setupState.hw_snapshot))) {
       detectPcIntoDraft(true, false);
@@ -1934,16 +2797,31 @@
 
   function openPcModal() {
     syncDraftsFromState();
+    missingPromptCtx = null;
     modalMode = "pc";
     renderModal();
     refreshPreview();
   }
 
-  function openModelsModal() {
+  function openModelsModal(targetModelId = null, opts = null) {
     syncDraftsFromState();
+    missingPromptCtx = (opts && opts.missingPrompt) || null;
     modalMode = "models";
+    const mid = targetModelId || draftModelId;
+    const startNew = Boolean(opts && opts.createNew);
+    const targetVid = (opts && opts.variantId) || (startNew ? "__new__" : null);
+    loadVariantIntoDraft(mid, targetVid, { startNew });
     renderModal();
     refreshPreview();
+  }
+
+  function applyExternalState(nextState) {
+    if (!nextState || typeof nextState !== "object") return;
+    setupState = { ...(setupState || {}), ...nextState };
+    syncVramDraftsFromState();
+    updateYourPcBanner();
+    renderVramControlsBar();
+    renderContextControlsBar();
   }
 
   async function init(api) {
@@ -1971,8 +2849,18 @@
         updateYourPcBanner();
         renderVramControlsBar();
         renderContextControlsBar();
+        if (hostApi && typeof hostApi.onSetupLoaded === "function") {
+          hostApi.onSetupLoaded(setupState);
+        }
         if (!data.ready) {
-          openWizard(data.step || 1);
+          if (data.reason === "active_model_missing" && data.broken_active_model) {
+            openModelsModal(data.broken_active_model.id, {
+              variantId: data.broken_active_model.variant_id || null,
+              missingPrompt: { brokenActive: data.broken_active_model },
+            });
+          } else {
+            openWizard(data.step || 1);
+          }
         }
       }
     } catch (err) {
@@ -1986,6 +2874,7 @@
     openModelsModal,
     openWizard,
     setActiveMode,
+    applyExternalState,
     refreshContextPreview: renderContextControlsBar,
     getState: () => setupState,
   };

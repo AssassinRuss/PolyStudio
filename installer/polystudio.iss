@@ -12,7 +12,7 @@
 ;      Offers selective updates only for missing/outdated components while preserving chats/ and pc_profile.json.
 
 #define MyAppName "PolyStudio"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyEngineVersion "0.1.66"
 #define MyRuntimeVersion "3.12-2026.12.22"
 #define MyPublisher "Akim Khokhlov"
@@ -72,6 +72,11 @@ Source: "{#StageDir}\cuda13\cuda13_libs\*"; DestDir: "{app}\terminal\cuda13_libs
 Source: "{#StageDir}\cuda12\engine-poly-cuda12\*"; DestDir: "{app}\terminal\engine-poly-cuda12"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ShouldInstallCuda12Engine
 Source: "{#StageDir}\cuda12\cuda12_libs\*"; DestDir: "{app}\terminal\cuda12_libs"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ShouldInstallCuda12Libs
 
+[InstallDelete]
+; Clean up deprecated v1.0.0 stylesheets moved under chat_ui\assets\css\ in v1.1.0
+Type: files; Name: "{app}\chat_ui\assets\ag_ui.css"; Check: ShouldInstallApp
+Type: files; Name: "{app}\chat_ui\assets\base.css"; Check: ShouldInstallApp
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\PolyStudio.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\PolyStudio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
@@ -79,6 +84,7 @@ Name: "{group}\{cm:UninstallShortcut}"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{app}\PolyStudio.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\PolyStudio.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: ShouldAutoLaunchSilent
 
 [Code]
 var
@@ -217,7 +223,7 @@ begin
   if UpperGpu = '' then
   begin
     DetectedCudaBranch := 13;
-  end else if (Pos('GTX 10', UpperGpu) > 0) or (Pos('TITAN XP', UpperGpu) > 0) or (Pos('TESLA P', UpperGpu) > 0) or (Pos('QUADRO P', UpperGpu) > 0) then
+  end else if (Pos('GTX 10', UpperGpu) > 0) or (Pos('GT 10', UpperGpu) > 0) or (Pos('TITAN XP', UpperGpu) > 0) or (Pos('TITAN X (PASCAL)', UpperGpu) > 0) or (Pos('TESLA P', UpperGpu) > 0) or (Pos('QUADRO P', UpperGpu) > 0) then
   begin
     DetectedCudaBranch := 12;
   end else if (Pos('GTX 9', UpperGpu) > 0) or (Pos('GTX 7', UpperGpu) > 0) or (Pos('GTX 6', UpperGpu) > 0) or (Pos('GT 7', UpperGpu) > 0) then
@@ -275,7 +281,10 @@ begin
   Content := ReadTextFileSimple(EngPath);
   CurEngVer := ExtractJsonString(Content, 'version');
   CurEngCuda := ExtractJsonString(Content, 'cuda');
-  NeedEng := (CurEngVer = '') or (CurEngVer <> '{#MyEngineVersion}');
+  if Branch = 12 then
+    NeedEng := (CurEngVer = '') or (CurEngVer <> '{#MyEngineVersion}') or (not FileExists(AddBackslash(AppDir) + 'terminal\engine-poly-cuda12\strata-poly.exe'))
+  else
+    NeedEng := (CurEngVer = '') or (CurEngVer <> '{#MyEngineVersion}') or (not FileExists(AddBackslash(AppDir) + 'terminal\engine-poly\strata-poly.exe'));
 
   // 4. CUDA runtime DLLs check
   Content := ReadTextFileSimple(DllManifest);
@@ -516,4 +525,26 @@ end;
 function ShouldInstallCuda12Libs(): Boolean;
 begin
   Result := (SelectedCudaBranch() = 12) and IsItemCheckedSafe(IdxCudaLibs);
+end;
+
+function ShouldAutoLaunchSilent(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if UpperCase(ParamStr(I)) = '/AUTOLAUNCH' then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  if WizardSilent then
+    RefreshComponentStatus();
+  Result := '';
 end;
